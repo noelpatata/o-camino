@@ -1,0 +1,12 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+signing.properties
+*.jks
+*.keystore
+*.log
+shots/
+CLAUDE.md
+tools/adb.sh
+.idea/

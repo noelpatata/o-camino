@@ -1,0 +1,225 @@
+package com.noel.ocamino
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationManager
+import android.os.Build
+import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import org.osmdroid.util.GeoPoint
+import java.time.LocalDate
+
+/** Favourite stops, in the order they were added. */
+class Favourites(ctx: Context) {
+    private val prefs = ctx.getSharedPreferences("ocamino", Context.MODE_PRIVATE)
+    val ids = mutableStateListOf<Int>().apply {
+        addAll(prefs.getString("favs", "").orEmpty().split(',').mapNotNull { it.trim().toIntOrNull() })
+    }
+
+    fun has(id: Int) = id in ids
+
+    fun toggle(id: Int) {
+        if (!ids.remove(id)) ids.add(id)
+        prefs.edit().putString("favs", ids.joinToString(",")).apply()
+    }
+}
+
+/** A trip kept on the home screen. [from] null: from wherever the phone is. */
+data class SavedRoute(val from: Place?, val to: Place) {
+    /** Turned round when the phone is nearer the far end: the same card works for the way back. */
+    fun facing(lat: Double?, lon: Double?): SavedRoute {
+        if (from == null || lat == null || lon == null) return this
+        return if (metres(lat, lon, to.lat, to.lon) < metres(lat, lon, from.lat, from.lon)) SavedRoute(to, from) else this
+    }
+}
+
+/** His own routes, in the order he added them. */
+class SavedRoutes(ctx: Context) {
+    private val prefs = ctx.getSharedPreferences("ocamino", Context.MODE_PRIVATE)
+    val list = mutableStateListOf<SavedRoute>().apply {
+        runCatching { addAll(parse(prefs.getString("routes", "[]")!!)) }
+    }
+
+    /** Saved either way round. */
+    fun find(r: SavedRoute) = list.firstOrNull { it == r || (it.from == r.to && it.to == r.from) }
+
+    fun toggle(r: SavedRoute) {
+        val old = find(r)
+        if (old != null) list.remove(old) else list.add(r)
+        prefs.edit().putString("routes", write(list)).apply()
+    }
+
+    companion object {
+        private fun json(p: Place) = JSONObject().put("n", p.name).put("d", p.detail).put("la", p.lat).put("lo", p.lon)
+        private fun place(o: JSONObject) = Place(o.getString("n"), o.getString("d"), o.getDouble("la"), o.getDouble("lo"))
+
+        fun write(l: List<SavedRoute>): String = JSONArray().also { a ->
+            l.forEach { r -> a.put(JSONObject().put("to", json(r.to)).also { o -> r.from?.let { o.put("from", json(it)) } }) }
+        }.toString()
+
+        fun parse(text: String): List<SavedRoute> = JSONArray(text).let { a ->
+            (0 until a.length()).map { i -> a.getJSONObject(i).let { o -> SavedRoute(o.optJSONObject("from")?.let(::place), place(o.getJSONObject("to"))) } }
+        }
+    }
+}
+
+data class Live<T>(val data: T? = null, val at: Long = 0L, val failed: Boolean = false)
+
+/**
+ * A bus placed on its line: [m] metres along [route] of direction [dir], or [route] null when it is
+ * off every route (depot, detour) and only its GPS point counts. [id] is ours, see [LiveStore.follow].
+ */
+class Bus(val id: Int, val line: Line, val dir: Int, val route: Route?, val m: Double, val v: Vehicle) {
+    val point get() = GeoPoint(v.lat, v.lon)
+}
+
+/** Live data shared by every screen, so going from a list to a stop shows numbers at once. */
+class LiveStore {
+    val stops = mutableStateMapOf<Int, Live<List<Arrival>>>()
+    val plans = mutableStateMapOf<SavedRoute, Live<Plan>>()
+    var buses by mutableStateOf(Live<List<Bus>>())
+        private set
+    private val timetables = HashMap<Pair<Int, LocalDate>, Timetable>()
+    private var nextId = 1
+
+    private suspend fun <T> fetch(what: String, block: () -> T): Result<T> = try {
+        Result.success(withContext(Dispatchers.IO) { block() })
+    } catch (e: CancellationException) {
+        throw e // screen left: not a failure
+    } catch (e: Exception) {
+        Log.w("OCamino", "$what: $e")
+        Result.failure(e)
+    }
+
+    /** Runs [step] every [ms] while the caller is active, slowing down to a minute while it fails. */
+    private suspend fun poll(ms: Long, step: suspend () -> Boolean) {
+        var wait = ms
+        while (true) {
+            wait = if (step()) ms else minOf(wait * 2, 60_000L)
+            delay(wait)
+        }
+    }
+
+    suspend fun followStops(ids: List<Int>, everyMs: Long) {
+        if (ids.isEmpty()) return
+        poll(everyMs) {
+            val r = fetch("stops") { Api.arrivals(ids.distinct()) }
+            val now = System.currentTimeMillis()
+            r.onSuccess { m -> m.forEach { (id, list) -> stops[id] = Live(list, now) } }
+                .onFailure { ids.forEach { stops[it] = (stops[it] ?: Live()).copy(failed = true) } }
+            r.isSuccess
+        }
+    }
+
+    /** Every bus in the city, every 5 s like the site's own map. */
+    suspend fun followBuses(net: Network) = poll(5_000) {
+        val r = fetch("vehicles") { Api.vehicles() }
+        r.onSuccess { list ->
+            val old = buses.data.orEmpty()
+            buses = Live(withContext(Dispatchers.Default) { follow(net, list, old) }, System.currentTimeMillis())
+        }.onFailure { buses = buses.copy(failed = true) }
+        r.isSuccess
+    }
+
+    /**
+     * The feed does not say which bus is which, so each keeps the id of the nearest bus of its line
+     * in the previous reading, if it could have driven from there.
+     */
+    internal fun follow(net: Network, list: List<Vehicle>, old: List<Bus>): List<Bus> {
+        val pairs = list.flatMapIndexed { i, v ->
+            old.filter { it.line.id == v.line }.mapNotNull { o ->
+                val d = metres(v.lat, v.lon, o.v.lat, o.v.lon)
+                val dt = (v.fixAt - o.v.fixAt) / 1000.0
+                if (dt >= 0 && d <= 100 + dt * 25) Triple(i, o.id, d + if (v.sense == o.v.sense) 0 else 150) else null
+            }
+        }.sortedBy { it.third }
+        val ids = HashMap<Int, Int>()
+        val used = HashSet<Int>()
+        for ((i, id, _) in pairs) if (i !in ids && used.add(id)) ids[i] = id
+        return list.mapIndexedNotNull { i, v -> net.line(v.line)?.let { place(ids[i] ?: nextId++, it, v) } }
+    }
+
+    /**
+     * Which way it runs and where on the route. A moving bus is trusted by its GPS and heading:
+     * the feed's sense digit is usually right but sometimes stale at the end of a trip. Standing
+     * still it has no heading, so there the digit decides.
+     */
+    private fun place(id: Int, line: Line, v: Vehicle): Bus {
+        val g = GeoPoint(v.lat, v.lon)
+        val heading = v.heading.takeIf { v.kmh > 5 }
+        val best = line.dirs.map { rs ->
+            rs.mapNotNull { r -> r.path.snap(g, heading)?.let { r to it } }.minByOrNull { it.second.off }
+        }
+        val told = (v.sense - 1).takeIf { it in line.dirs.indices }
+        val off = best.map { it?.second?.off ?: Double.MAX_VALUE }
+        val near = off.indices.minByOrNull { off[it] } ?: 0
+        val dir = when {
+            told == null -> near
+            heading != null && off[near] < 40 && off[told] > 60 -> near
+            else -> told
+        }
+        val b = best[dir]?.takeIf { it.second.off < 60 }
+        return Bus(id, line, dir, b?.first, b?.second?.m ?: 0.0, v)
+    }
+
+    suspend fun places(text: String): Result<List<Place>> = fetch("places") { Api.places(text) }
+
+    suspend fun plan(lat: Double, lon: Double, to: Place, at: String?): Result<Plan> = fetch("plan") { Api.plan(lat, lon, to, at) }
+
+    /** Next trips for the home screen's routes, once a minute; [lat], [lon] for those that start at the phone. */
+    suspend fun followPlans(routes: List<SavedRoute>, lat: Double?, lon: Double?) {
+        if (routes.isEmpty()) return
+        poll(60_000) {
+            routes.map { r ->
+                val la = r.from?.lat ?: lat ?: return@map true
+                val lo = r.from?.lon ?: lon ?: return@map true
+                val p = plan(la, lo, r.to, null)
+                plans[r] = p.fold({ Live(it, System.currentTimeMillis()) }, { (plans[r] ?: Live()).copy(failed = true) })
+                p.isSuccess
+            }.all { it }
+        }
+    }
+
+    /** Today's departures of a line; asked once a day. */
+    suspend fun timetable(line: Int): Timetable? {
+        val key = line to LocalDate.now(Api.MADRID)
+        return timetables[key] ?: fetch("timetable $line") { Api.timetable(line, key.second) }.getOrNull()
+            ?.also { timetables[key] = it }
+    }
+}
+
+object Locator {
+    fun granted(ctx: Context) =
+        ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    /** Calls back with the newest cached fix right away, then once more with a fresh one. */
+    @SuppressLint("MissingPermission")
+    fun locate(ctx: Context, onFix: (Location) -> Unit) {
+        if (!granted(ctx)) return
+        val lm = ctx.getSystemService(LocationManager::class.java) ?: return
+        val providers = runCatching { lm.getProviders(true) }.getOrDefault(emptyList())
+        providers.mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
+            .maxByOrNull { it.time }?.let(onFix)
+        val p = when {
+            Build.VERSION.SDK_INT >= 31 && LocationManager.FUSED_PROVIDER in providers -> LocationManager.FUSED_PROVIDER
+            LocationManager.NETWORK_PROVIDER in providers -> LocationManager.NETWORK_PROVIDER
+            LocationManager.GPS_PROVIDER in providers -> LocationManager.GPS_PROVIDER
+            else -> return
+        }
+        runCatching { lm.getCurrentLocation(p, null, ctx.mainExecutor) { it?.let(onFix) } }
+    }
+}
