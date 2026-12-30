@@ -56,7 +56,7 @@ class MapInteractionTest {
         val vehicles = Api.parseVehicles(javaClass.getResource("/vehicles.json")!!.readText())
         val vehicle = vehicles.single { it.line == 2 && it.lat == 42.870668 }
         val bus = LiveStore().follow(net, listOf(vehicle), emptyList()).single()
-        val selected = BusSelection(bus.dir, bus.route?.id)
+        val selected = bus.selection()
         assertEquals(1, bus.line.initialDirection(null, null, selected))
         val route = requireNotNull(selected.routeOn(bus.line))
         assertEquals(21, route.id)
@@ -64,5 +64,14 @@ class MapInteractionTest {
         val invalid = BusSelection(77, 21)
         assertNull(invalid.routeOn(bus.line))
         assertEquals(0, bus.line.initialDirection(null, null, invalid))
+    }
+
+    @Test fun aSharedStreetDoesNotChooseTheDestinationOfTheFirstLineSixVariant() {
+        val vehicles = Api.parseVehicles(javaClass.getResource("/vehicles.json")!!.readText())
+        val vehicle = vehicles.single { it.line == 6 && it.lat == 42.87393416 }
+        val bus = LiveStore().follow(net, listOf(vehicle), emptyList()).single()
+        assertTrue(requireNotNull(bus.route).id in listOf(31, 33, 35, 36))
+        assertEquals(bus.dir, bus.selection().dir)
+        assertNull(bus.selection().routeOn(bus.line))
     }
 }

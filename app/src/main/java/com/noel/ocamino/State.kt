@@ -90,8 +90,14 @@ data class Live<T>(val data: T? = null, val at: Long = 0L, val failed: Boolean =
  * A bus placed on its line: [m] metres along [route] of direction [dir], or [route] null when it is
  * off every route (depot, detour) and only its GPS point counts. [id] is ours, see [LiveStore.follow].
  */
-class Bus(val id: Int, val line: Line, val dir: Int, val route: Route?, val m: Double, val v: Vehicle) {
+class Bus(
+    val id: Int, val line: Line, val dir: Int, val route: Route?, val m: Double, val v: Vehicle,
+    private val sharedPath: Boolean = false,
+) {
     val point get() = GeoPoint(v.lat, v.lon)
+
+    // The marker can snap to a shared segment without implying a particular destination.
+    fun selection() = BusSelection(dir, route?.id?.takeUnless { sharedPath })
 }
 
 /** Keep a genuinely empty response distinct from one where every reading has expired. */
@@ -206,9 +212,10 @@ class LiveStore {
     private fun place(id: Int, line: Line, v: Vehicle): Bus {
         val g = GeoPoint(v.lat, v.lon)
         val heading = v.heading.takeIf { v.kmh > 5 }
-        val best = line.dirs.map { rs ->
-            rs.mapNotNull { r -> r.path.snap(g, heading)?.let { r to it } }.minByOrNull { it.second.off }
+        val matches = line.dirs.map { routes ->
+            routes.mapNotNull { r -> r.path.snap(g, heading)?.let { r to it } }
         }
+        val best = matches.map { routes -> routes.minByOrNull { it.second.off } }
         val told = (v.sense - 1).takeIf { it in line.dirs.indices }
         val off = best.map { it?.second?.off ?: Double.MAX_VALUE }
         val near = off.indices.minByOrNull { off[it] } ?: 0
@@ -218,7 +225,10 @@ class LiveStore {
             else -> told
         }
         val b = best[dir]?.takeIf { it.second.off < 60 }
-        return Bus(id, line, dir, b?.first, b?.second?.m ?: 0.0, v)
+        val shared = b != null && matches[dir].any { (route, snap) ->
+            route.stops.last() != b.first.stops.last() && snap.off <= b.second.off + 10
+        }
+        return Bus(id, line, dir, b?.first, b?.second?.m ?: 0.0, v, shared)
     }
 
     suspend fun places(text: String): Result<List<Place>> = fetch("places") { Api.places(text) }

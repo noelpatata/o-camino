@@ -212,12 +212,13 @@ fun LineScreen(
     }
 
     // Only the routes that run today, busiest first; the one serving his stop is picked for him.
-    val routes = remember(line, dir, times, initialRoute, fromStop) {
+    val unknownBranch = selectedBus?.dir == dir && initialRoute == null && line.dirs[dir].size > 1
+    val routes = remember(line, dir, times, initialRoute, fromStop, unknownBranch) {
         val all = line.dirs[dir]
         val n = { r: Route -> times?.get(r.id)?.size ?: 0 }
         val serving = all.filter { n(it) > 0 }
         // A timetable can omit a variant already in transit, including the one just tapped.
-        if (serving.isEmpty()) all else all.filter { r ->
+        if (unknownBranch || serving.isEmpty()) all else all.filter { r ->
             n(r) > 0 || r === initialRoute || (fromStop in r.stops && serving.none { fromStop in it.stops })
         }.sortedByDescending(n)
     }
@@ -281,10 +282,16 @@ fun LineScreen(
         },
     ) { pad ->
         val header: @Composable () -> Unit = {
+            val unconfirmed = unknownBranch && picked == null
             if (!line.circular) PrimaryTabRow(selectedTabIndex = dir) {
                 line.dirs.indices.forEach { d ->
                     Tab(selected = d == dir, onClick = { selectedDir = d }, text = {
-                        Text("→ ${if (d == dir) route.to else line.towards(d)}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val destination = when {
+                            d != dir -> line.towards(d)
+                            unconfirmed -> "Varios recorridos"
+                            else -> route.to
+                        }
+                        Text("→ $destination", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     })
                 }
             }
@@ -294,7 +301,11 @@ fun LineScreen(
                     Modifier.fillMaxWidth().clickable { open = true }.padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(route.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        if (unconfirmed) "Destino del bus sin confirmar" else route.name,
+                        Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+                        maxLines = if (unconfirmed) 2 else 1, overflow = TextOverflow.Ellipsis,
+                    )
                     Text("Otros recorridos", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(start = 12.dp))
                     DropdownMenu(open, { open = false }) {
                         routes.forEach { r ->

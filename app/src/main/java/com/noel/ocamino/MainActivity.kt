@@ -108,7 +108,7 @@ fun App(net: Network, favs: Favourites, routes: SavedRoutes, live: LiveStore, re
         )
         Screen.AllLines -> LinesScreen(net, onBack = { back() }, openLine = { openLine(it, null) })
         Screen.CityMap -> CityMapScreen(net, live, resumed, onBack = { back() }, openStop = openStop) { bus ->
-            stack.add(Screen.LinePage(bus.line.id, null, bus = BusSelection(bus.dir, bus.route?.id)))
+            stack.add(Screen.LinePage(bus.line.id, null, bus = bus.selection()))
         }
         is Screen.PlanPage -> PlanScreen(
             net, s.from, s.to, routes, live, resumed, onBack = { back() },
