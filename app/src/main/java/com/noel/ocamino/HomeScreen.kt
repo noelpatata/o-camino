@@ -4,7 +4,6 @@ package com.noel.ocamino
 
 import android.Manifest
 import android.content.Context
-import android.location.Location
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -86,11 +85,9 @@ fun HomeScreen(
 ) {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("ocamino", Context.MODE_PRIVATE) }
-    var granted by remember { mutableStateOf(Locator.granted(ctx)) }
-    var fix by remember { mutableStateOf<Location?>(null) }
+    var granted by remember(resumed) { mutableStateOf(Locator.granted(ctx)) }
     val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
         granted = res.values.any { it }
-        if (granted) Locator.locate(ctx) { fix = it }
     }
     val perms = arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
     // First launch: ask straight away, nearby stops are half the point of the home screen.
@@ -100,24 +97,31 @@ fun HomeScreen(
             askLocation.launch(perms)
         }
     }
-    LaunchedEffect(resumed, granted) {
-        if (resumed && granted) Locator.locate(ctx) { fix = it }
-    }
-
-    val near = fix?.let { net.nearest(it.latitude, it.longitude) }.orEmpty()
+    val fix = rememberFix(resumed && granted)
+    val near = remember(net, fix) { fix?.let { net.nearest(it.latitude, it.longitude) }.orEmpty() }
     val farAway = (near.firstOrNull()?.second ?: 0) > 3000
     // Without a position in Santiago the screen still shows live times: the busiest stops in the centre.
     val main = remember(net) { net.known() }
-    val noPlace = !granted || farAway
-    val nearShown: List<Pair<Stop, Int?>> = (if (noPlace) main.map { it to null } else near).filter { it.first.id !in favs.ids }
+    val noPlace = fix == null || farAway
+    val approximate = !noPlace && !Locator.precise(ctx)
+    val nearShown = when {
+        noPlace -> main.map { it to null }
+        approximate -> near.map { it.first to null }
+        else -> near
+    }.filter { it.first.id !in favs.ids }
     // His position in ~100 m steps, so GPS jitter doesn't ask for everything again.
     val lat = fix?.takeIf { !farAway }?.let { Math.round(it.latitude * 1000) / 1000.0 }
     val lon = fix?.takeIf { !farAway }?.let { Math.round(it.longitude * 1000) / 1000.0 }
-    val shownRoutes = routes.list.map { it.facing(lat, lon) }
-    LaunchedEffect(shownRoutes, lat, lon, resumed, query.isBlank()) {
-        if (resumed && query.isBlank()) live.followPlans(shownRoutes, lat, lon)
+    val shownRoutes = routes.list.map { it.facing(lat, lon) }.distinct()
+    val requests = shownRoutes.associateWith { it.request(lat, lon) }
+    val searches = requests.values.filterNotNull().distinct()
+    LaunchedEffect(searches, resumed, query.isBlank(), live.planDay) {
+        if (resumed && query.isBlank()) live.followPlans(searches)
     }
-    val boards = shownRoutes.mapNotNull { r -> live.plans[r]?.data?.trips?.firstOrNull()?.legs?.firstOrNull { it.line != null }?.fromStop }
+    val boards = searches.mapNotNull { request ->
+        live.plans[request]?.fresh(maxAgeMs = 120_000L)?.trips?.firstOrNull()
+            ?.legs?.firstOrNull { it.line != null }?.fromStop
+    }
     val watched = (boards + favs.ids.toList() + nearShown.map { it.first.id }).distinct()
     // One request covers every card on screen.
     LaunchedEffect(watched, resumed, query.isBlank()) {
@@ -127,23 +131,28 @@ fun HomeScreen(
     // Search and home are different lists: never carry one's scroll position into the other,
     // and every new query starts at the top (it used to open scrolled to the bottom).
     val searching = query.isNotBlank()
-    var places by remember { mutableStateOf(emptyList<Place>()) }
-    var searchingPlaces by remember { mutableStateOf(false) }
-    LaunchedEffect(query) {
-        val q = query.trim()
-        if (q.length < 3 || q.all(Char::isDigit)) {
-            places = emptyList()
-            searchingPlaces = false
-            return@LaunchedEffect
+    val q = query.trim()
+    val lookUpPlace = q.length >= 3 && !q.all(Char::isDigit)
+    var places by remember(q) { mutableStateOf(if (lookUpPlace) Known.first(q, emptyList()) else emptyList()) }
+    var searchingPlaces by remember(q) { mutableStateOf(lookUpPlace) }
+    var placeSearchFailed by remember(q) { mutableStateOf(false) }
+    // Typing 691 should not force two large layouts for 6 and 69 before the last keystroke.
+    var ready by remember(q) { mutableStateOf(q.length !in 1..2 || !q.all(Char::isDigit)) }
+    LaunchedEffect(q) {
+        if (!ready) {
+            delay(150)
+            ready = true
         }
-        places = Known.first(q, emptyList())
-        searchingPlaces = true
+        if (!lookUpPlace) return@LaunchedEffect
         delay(350) // until he stops typing
-        places = Known.first(q, live.places(q).getOrDefault(emptyList())).take(5)
+        val result = live.places(q)
+        placeSearchFailed = result.isFailure
+        places = Known.first(q, result.getOrDefault(emptyList())).take(5)
         searchingPlaces = false
     }
-    val listState = remember(searching) { LazyListState() }
-    LaunchedEffect(query) { if (searching) listState.scrollToItem(0) }
+    val lines = remember(net, q, ready) { if (ready && searching) net.searchLines(q) else emptyList() }
+    val stops = remember(net, q, ready) { if (ready && searching) net.searchStops(q) else emptyList() }
+    val listState = remember(q) { LazyListState() }
 
     Scaffold(
         topBar = { SearchBarRow(query, onQuery) },
@@ -160,9 +169,14 @@ fun HomeScreen(
             if (searching) {
                 if (places.isNotEmpty()) item { SectionTitle("Ir a") }
                 items(places) { p -> PlaceRow(p) { openPlan(null, p) } }
-                val lines = net.searchLines(query)
-                val stops = net.searchStops(query)
-                if (lines.isEmpty() && stops.isEmpty() && places.isEmpty()) item { Dim(if (searchingPlaces) "Buscando…" else "Nada con \"${query.trim()}\"", Modifier.padding(16.dp)) }
+                if (ready && lines.isEmpty() && stops.isEmpty() && places.isEmpty()) item {
+                    val message = when {
+                        searchingPlaces -> "Buscando…"
+                        placeSearchFailed -> "No se ha podido buscar el lugar."
+                        else -> "Nada con \"${query.trim()}\""
+                    }
+                    Dim(message, Modifier.padding(16.dp))
+                }
                 if (lines.isNotEmpty()) item { SectionTitle("Líneas") }
                 items(lines, key = { "l${it.id}" }) { line ->
                     Row(
@@ -201,7 +215,7 @@ fun HomeScreen(
 
             item { SectionTitle("Mis rutas") }
             items(shownRoutes, key = { "r$it" }) { r ->
-                RouteCard(net, r, live) { openPlan(r.from, r.to) }
+                RouteCard(net, r, live, requests[r]) { openPlan(r.from, r.to) }
             }
             item {
                 OutlinedButton(onClick = newRoute, modifier = Modifier.fillMaxWidth()) {
@@ -214,7 +228,10 @@ fun HomeScreen(
             if (favs.ids.isNotEmpty()) {
                 item { SectionTitle("Favoritas") }
                 items(favs.ids.toList(), key = { "f$it" }) { id ->
-                    net.stop(id)?.let { StopCard(net, it, live, null) { openStop(id) } }
+                    net.stop(id)?.let { stop ->
+                        val distance = fix?.takeIf { Locator.precise(ctx) }?.let { distanceM(it.latitude, it.longitude, stop.lat, stop.lon) }
+                        StopCard(net, stop, live, distance) { openStop(id) }
+                    }
                 }
             }
 
@@ -227,7 +244,8 @@ fun HomeScreen(
                         FilledTonalButton(onClick = { askLocation.launch(perms) }) { Text("Activar ubicación") }
                     }
                 }
-            } else if (fix == null) item { Dim("Buscando dónde estás…", Modifier.padding(start = 4.dp)) }
+            } else if (fix == null) item { Dim("Sin ubicación. Puedes elegir una parada.", Modifier.padding(start = 4.dp)) }
+            else if (approximate) item { Dim("Ubicación aproximada. Comprueba la parada.", Modifier.padding(start = 4.dp)) }
             items(nearShown, key = { "n${it.first.id}" }) { (stop, d) -> StopCard(net, stop, live, d) { openStop(stop.id) } }
 
             if (favs.ids.isEmpty()) item {
@@ -330,36 +348,38 @@ private fun StopResultRow(net: Network, stop: Stop, fav: Boolean, onClick: () ->
     }
 }
 
+// Opposite sides of a street can both be within the accuracy of the GPS fix.
+internal fun stopLocation(id: Int, distance: Int?): String = buildString {
+    append("Parada $id")
+    if (distance != null) {
+        append(if (distance < 10) " · a menos de 10 m" else " · a ${distText(distance)}")
+        if (distance in 41..3000) append(" · ${walkMinutes(distance)} min andando")
+    }
+}
+
 @Composable
 fun StopCard(net: Network, stop: Stop, live: LiveStore, distance: Int?, onClick: () -> Unit) {
     Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    stop.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    when {
-                        distance == null -> ""
-                        distance <= 40 -> "Estás en esta parada"
-                        else -> "a ${walkMinutes(distance)} min andando"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Spacer(Modifier.padding(top = 8.dp))
+            Text(
+                stop.name,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                stopLocation(stop.id, distance),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
             val st = live.stops[stop.id]
-            val data = st?.data
+            val data = st?.freshArrivals()
             when {
-                data == null && st?.failed == true -> Dim("Sin conexión")
+                data == null && st?.failed == true -> Dim("Sin datos recientes")
                 data == null -> Dim("Cargando…")
-                data.isEmpty() -> Dim("Ningún bus en camino ahora")
+                data.isEmpty() -> Dim("Sin previsiones de llegada")
                 else -> Column {
                     val shown = data.take(MAX_ROWS)
                     shown.forEach { ArrivalRow(net.line(it.line), it.minutes, st.at, net.line(it.line)?.headingFrom(stop.id)) }
@@ -375,9 +395,10 @@ fun StopCard(net: Network, stop: Stop, live: LiveStore, distance: Int?, onClick:
 
 /** One of his routes: the next bus to catch for it, live. */
 @Composable
-private fun RouteCard(net: Network, r: SavedRoute, live: LiveStore, onClick: () -> Unit) {
-    val p = live.plans[r]
-    val trip = p?.data?.trips?.firstOrNull()
+private fun RouteCard(net: Network, r: SavedRoute, live: LiveStore, request: PlanRequest?, onClick: () -> Unit) {
+    val p = request?.let { live.plans[it] }
+    val plan = p?.fresh(maxAgeMs = 120_000L)
+    val trip = plan?.trips?.firstOrNull()
     val bus = trip?.legs?.firstOrNull { it.line != null }
     Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
@@ -390,15 +411,17 @@ private fun RouteCard(net: Network, r: SavedRoute, live: LiveStore, onClick: () 
             )
             Spacer(Modifier.height(8.dp))
             when {
-                p?.data == null && p?.failed == true -> Dim("Sin conexión")
-                p?.data == null -> Dim("Buscando el mejor bus…")
+                request == null -> Dim("Elige el punto de partida")
+                live.needsOrigin(request) -> Dim("No hay paradas cerca del origen. Toca para cambiarlo.")
+                p?.failed == true -> Dim("No se ha podido actualizar la ruta")
+                plan == null -> Dim("Buscando el mejor bus…")
                 trip == null -> Dim("Ningún bus te lleva ahora")
                 bus == null -> Dim("Andando llegas antes: ${trip.minutes} min")
                 else -> {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         LineBadge(net.line(bus.line!!))
                         Spacer(Modifier.width(12.dp))
-                        val soon = liveMinutes(bus, live)
+                        val soon = net.line(bus.line)?.minutesForTrip(bus, live)
                         Text(
                             when {
                                 soon == null -> "a las ${bus.leaves}"
@@ -413,6 +436,7 @@ private fun RouteCard(net: Network, r: SavedRoute, live: LiveStore, onClick: () 
                         Dim("llegas ${trip.arrives}")
                     }
                     Dim("En ${bus.fromName}", Modifier.padding(top = 4.dp))
+                    if (bus.towards.isNotBlank()) Dim("Dirección: ${bus.towards}")
                 }
             }
         }

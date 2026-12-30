@@ -12,7 +12,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.LocalContext
@@ -29,8 +28,10 @@ import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.hypot
 
 private const val ME = 0xFF1E88E5.toInt()
+private const val STOP_RING = 0xFF455A64.toInt()
 
 /** Never drawn further than this past the last GPS point: buses stop at lights. */
 private const val MAX_GUESS_S = 15.0
@@ -47,11 +48,26 @@ fun strokeColor(c: Int): Int {
     return 0xFF000000.toInt() or d(16) or d(8) or d(0)
 }
 
+/** Visit markers in paint order. The top visible hit wins, otherwise use the nearest within 24 dp. */
+internal class MapTap<T> {
+    private var nearest = 24f
+    var selected: T? = null
+        private set
+
+    fun consider(distanceDp: Float, radiusDp: Float, marker: T) {
+        if (distanceDp <= radiusDp) nearest = 0f
+        else if (distanceDp <= nearest) nearest = distanceDp
+        else return
+        selected = marker
+    }
+}
+
 /** Stops as rings and buses as badges, over the route. */
 private class BusOverlay(ctx: Context) : Overlay() {
     var onStop: (Int) -> Unit = {}
     var onBus: ((Bus) -> Unit)? = null
-    var color = 0xFF455A64.toInt()
+    var color = STOP_RING
+    var resumed = false
     var stops: List<Stop> = emptyList()
     var stopsFromZoom = 0.0
     var highlight: Int? = null
@@ -71,6 +87,8 @@ private class BusOverlay(ctx: Context) : Overlay() {
     private class Track(var bus: Bus, var shown: Double) {
         var cap = 0.0
         var drawnAt = 0L
+        var moving = false
+        val point get() = bus.route?.path?.pointAt(shown) ?: bus.point
     }
 
     private val tracks = HashMap<Int, Track>()
@@ -103,6 +121,8 @@ private class BusOverlay(ctx: Context) : Overlay() {
             gap > -60 -> 0.0
             else -> gap * minOf(1.0, dt / 1.5)
         }
+        t.moving = (mps > 0 && age < MAX_GUESS_S && target < t.cap) ||
+            target - t.shown > 0.01 || target - t.shown <= -60
         return path.pointAt(t.shown)
     }
 
@@ -124,31 +144,36 @@ private class BusOverlay(ctx: Context) : Overlay() {
         drawCircle(x, y, r, ring)
     }
 
+    private inline fun visibleStops(map: MapView, visit: (Stop, GeoPoint, Float) -> Unit) {
+        val zoom = map.zoomLevelDouble
+        if (zoom < stopsFromZoom) return
+        val box = map.boundingBox.increaseByScale(1.1f)
+        for (s in stops) {
+            val g = GeoPoint(s.lat, s.lon)
+            if (box.contains(g)) visit(s, g, if (s.id == highlight) 7f else if (zoom < 14) 3f else 4.5f)
+        }
+    }
+
+    // The other way first, underneath; the bus coming to him last, on top.
+    private fun drawOrder() = tracks.values.sortedWith(compareBy({ dir == null || it.bus.dir == dir }, { it.bus.id == focusBus }, { it.bus.id }))
+
+    private fun badgeRadius(b: Bus) = if (dir != null && b.dir != dir) 9f else if (codes) 12f else 14f
+
     override fun draw(c: Canvas, map: MapView, shadow: Boolean) {
         if (shadow) return
         val pj = map.projection
-        val zoom = map.zoomLevelDouble
-        if (zoom >= stopsFromZoom) {
-            val box = map.boundingBox.increaseByScale(1.1f)
-            for (s in stops) {
-                val g = GeoPoint(s.lat, s.lon)
-                if (!box.contains(g)) continue
-                pj.toPixels(g, p)
-                val hl = s.id == highlight
-                val r = (if (hl) 7f else if (zoom < 14) 3f else 4.5f) * dp
-                c.dot(p.x.toFloat(), p.y.toFloat(), r, if (hl) color else -1, color, 2.5f * dp)
-            }
+        visibleStops(map) { s, g, radius ->
+            pj.toPixels(g, p)
+            c.dot(p.x.toFloat(), p.y.toFloat(), radius * dp, if (s.id == highlight) color else -1, color, 2.5f * dp)
         }
-        // The other way first, underneath; the bus coming to him last, on top.
-        val order = tracks.values.sortedWith(compareBy({ dir == null || it.bus.dir == dir }, { it.bus.id == focusBus }, { it.bus.id }))
-        for (t in order) {
+        for (t in drawOrder()) {
             val b = t.bus
             pj.toPixels(place(t), p)
             val x = p.x.toFloat()
             val y = p.y.toFloat()
             val faded = dir != null && b.dir != dir
             val bg = if (faded) (b.line.color and 0x00FFFFFF) or 0x99000000.toInt() else b.line.color
-            val r = (if (faded) 9f else if (codes) 12f else 14f) * dp
+            val r = badgeRadius(b) * dp
             if (b.id == focusBus) {
                 ring.color = ME
                 ring.strokeWidth = 3.5f * dp
@@ -189,31 +214,43 @@ private class BusOverlay(ctx: Context) : Overlay() {
         pj.restore(c, false)
         text.textAlign = Paint.Align.CENTER
         // ~12 fps is plenty for a bus and easy on the battery.
-        if (tracks.isNotEmpty() && map.isShown) map.postInvalidateDelayed(80)
+        if (resumed && map.isShown && tracks.values.any { it.moving }) map.postInvalidateDelayed(80)
     }
 
     override fun onSingleTapConfirmed(e: MotionEvent, map: MapView): Boolean {
         val pj = map.projection
-        fun far(g: GeoPoint): Float {
+        fun distanceDp(g: GeoPoint): Float {
             pj.toPixels(g, p)
-            return (p.x - e.x) * (p.x - e.x) + (p.y - e.y) * (p.y - e.y)
+            return hypot(p.x - e.x, p.y - e.y) / dp
         }
-        val reach = (24 * dp) * (24 * dp)
+        val tap = MapTap<() -> Unit>()
+        visibleStops(map) { s, g, radius ->
+            tap.consider(distanceDp(g), radius + 1.25f) { onStop(s.id) }
+        }
         onBus?.let { open ->
-            tracks.values.minByOrNull { far(place(it)) }?.takeIf { far(place(it)) < reach }?.let {
-                open(it.bus)
-                return true
+            for (t in drawOrder()) {
+                tap.consider(distanceDp(t.point), badgeRadius(t.bus) + 1f) { open(t.bus) }
             }
         }
-        if (map.zoomLevelDouble < stopsFromZoom) return false
-        val hit = stops.minByOrNull { far(GeoPoint(it.lat, it.lon)) } ?: return false
-        if (far(GeoPoint(hit.lat, hit.lon)) > reach) return false
-        onStop(hit.id)
+        val action = tap.selected ?: return false
+        action()
         return true
     }
 }
 
 private class MapParts(val map: MapView, val route: Polyline, val other: Polyline, val over: BusOverlay)
+
+/** A stop selected on this route can be far from the phone, e.g. when planning the return trip. */
+internal fun mapFocus(net: Network, route: Route?, highlight: Int?, me: GeoPoint?): GeoPoint? {
+    // Keep the city view in Santiago when the rider is away from the network, as on Home.
+    if (route == null) return me?.takeIf { p ->
+        net.stopList.any { distanceM(p.latitude, p.longitude, it.lat, it.lon) <= 3000 }
+    }
+    if (highlight != null && highlight in route.stops) {
+        net.stop(highlight)?.let { return GeoPoint(it.lat, it.lon) }
+    }
+    return me
+}
 
 /** OpenStreetMap with live buses. With [route]: that route, its stops, and [other] faded. Without: the city. */
 @Composable
@@ -234,8 +271,6 @@ fun BusMap(
 ) {
     val ctx = LocalContext.current
     val dark = isSystemInDarkTheme()
-    val stopTap = rememberUpdatedState(openStop)
-    val busTap = rememberUpdatedState(openBus)
     val parts = remember {
         Configuration.getInstance().apply {
             userAgentValue = ctx.packageName
@@ -244,6 +279,8 @@ fun BusMap(
         }
         val dp = ctx.resources.displayMetrics.density
         val map = MapView(ctx).apply {
+            // Compose can temporarily remove the view from its window. Dispose it exactly once.
+            setDestroyMode(false)
             setTileSource(TileSourceFactory.MAPNIK)
             setMultiTouchControls(true)
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
@@ -262,47 +299,67 @@ fun BusMap(
         val under = stroke(3.5f)
         val top = stroke(6f)
         val over = BusOverlay(ctx)
-        over.onStop = { stopTap.value(it) }
-        if (openBus != null) over.onBus = { busTap.value?.invoke(it) }
         map.overlays.addAll(listOf(under, top, over))
         MapParts(map, top, under, over)
     }
     val map = parts.map
     val over = parts.over
-    DisposableEffect(resumed) {
-        if (resumed) map.onResume() else map.onPause()
-        onDispose { }
+    DisposableEffect(map) { onDispose { map.onDetach() } }
+    DisposableEffect(map, resumed) {
+        over.resumed = resumed
+        if (resumed) {
+            map.onResume()
+            map.invalidate()
+        }
+        onDispose {
+            over.resumed = false
+            if (resumed) map.onPause()
+        }
     }
-    DisposableEffect(Unit) { onDispose { map.onDetach() } }
 
-    // Route and camera only change with the route picked.
-    LaunchedEffect(line?.id, route?.id, me != null) {
+    // A refreshed network can change stops and street geometry without changing any IDs.
+    LaunchedEffect(map, net, line, route, other) {
         if (line == null || route == null) {
             over.codes = true
+            over.color = STOP_RING
             over.stops = net.stopList
             over.stopsFromZoom = 15.5
-            me?.let { map.controller.setCenter(it) }
+            parts.route.setPoints(emptyList())
+            parts.other.setPoints(emptyList())
         } else {
             val c = strokeColor(line.color)
+            over.codes = false
             over.color = c
-            over.stops = route.stops.mapNotNull(net::stop)
+            over.stopsFromZoom = 0.0
+            over.stops = route.stops.distinct().mapNotNull(net::stop)
             parts.route.setPoints(route.path.points)
             parts.route.outlinePaint.color = c
             parts.other.setPoints(other?.path?.points.orEmpty())
             parts.other.outlinePaint.color = (c and 0x00FFFFFF) or 0x59000000
-            if (route.path.points.size > 1) {
-                // Lines run far out of town: open on the part around him, or around the stop he came from.
-                val at = me ?: highlight?.let(net::stop)?.let { GeoPoint(it.lat, it.lon) }
-                val around = route.path.points.filter { p -> at != null && distanceM(at.latitude, at.longitude, p.latitude, p.longitude) < 1800 }
-                val box = BoundingBox.fromGeoPoints(if (around.size > 5) around else route.path.points).increaseByScale(1.15f)
-                val fit = { map.zoomToBoundingBox(box, false, (24 * ctx.resources.displayMetrics.density).toInt()) }
-                if (map.width > 0) fit() else map.addOnFirstLayoutListener { _, _, _, _, _ -> fit() }
-            }
         }
         map.invalidate()
     }
-    LaunchedEffect(buses) {
-        over.setBuses(buses)
+    // Key on availability so a moving nearest stop or GPS returning to a selected stop
+    // doesn't undo the rider's pan and zoom.
+    val focus = remember(net, route, highlight, me) { mapFocus(net, route, highlight, me) }
+    DisposableEffect(map, route, focus != null) {
+        var pending: MapView.OnFirstLayoutListener? = null
+        if (route == null) {
+            focus?.let { map.controller.setCenter(it) }
+        } else if (route.path.points.size > 1) {
+            val around = route.path.points.filter { p -> focus != null && distanceM(focus.latitude, focus.longitude, p.latitude, p.longitude) < 1800 }
+            val box = BoundingBox.fromGeoPoints(if (around.size > 5) around else route.path.points).increaseByScale(1.15f)
+            val fit = { map.zoomToBoundingBox(box, false, (24 * ctx.resources.displayMetrics.density).toInt()) }
+            if (map.width > 0 && map.height > 0) fit() else {
+                pending = MapView.OnFirstLayoutListener { _, _, _, _, _ -> fit() }
+                map.addOnFirstLayoutListener(pending)
+            }
+        }
+        onDispose { pending?.let(map::removeOnFirstLayoutListener) }
+    }
+    LaunchedEffect(map, net, buses) {
+        // The previous snapshot's vehicles may remain until the first fresh reading comes in.
+        over.setBuses(buses.filter { net.line(it.line.id) === it.line })
         map.invalidate()
     }
 
@@ -312,6 +369,8 @@ fun BusMap(
         modifier = modifier.clipToBounds(),
         update = { m ->
             m.overlayManager.tilesOverlay.setColorFilter(if (dark) TilesOverlay.INVERT_COLORS else null)
+            over.onStop = openStop
+            over.onBus = openBus
             over.dir = dir
             over.highlight = highlight
             over.me = me

@@ -2,6 +2,7 @@ package com.noel.ocamino
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,11 +18,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+
+@Composable
+internal fun ServiceNotice(notice: String) {
+    val handler = LocalUriHandler.current
+    Text(
+        "$notice · Ver aviso de STELA",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.clickable {
+            runCatching { handler.openUri(HOLIDAY_NOTICE_URL) }
+        }.padding(vertical = 6.dp),
+    )
+}
 
 enum class BadgeSize { Small, Normal, Large }
 
@@ -62,10 +77,12 @@ private data class Quad(val a: Int, val b: Int, val c: Int, val d: Int)
 
 fun distText(m: Int) = if (m < 1000) "$m m" else String.format(java.util.Locale.ROOT, "%.1f km", m / 1000.0).replace('.', ',')
 
-private val clockFmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.ROOT)
+private val clockFmt = java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.ROOT)
+    .withZone(Api.MADRID)
 
 /** Wall-clock time a bus is due, from when the feed was read. */
-fun clockAt(fetchedAt: Long, minutes: Int): String = clockFmt.format(java.util.Date(fetchedAt + minutes * 60_000L))
+fun clockAt(fetchedAt: Long, minutes: Int): String =
+    clockFmt.format(java.time.Instant.ofEpochMilli(fetchedAt + minutes * 60_000L))
 
 /** One line at a stop, as one easy row:  [6]  5 min  19:19      → Os Tilos */
 @Composable

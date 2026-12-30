@@ -34,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -57,8 +58,9 @@ fun StopScreen(
     LaunchedEffect(stopId, resumed) {
         if (resumed) live.followStops(listOf(stopId), 5_000)
     }
-    val now by produceState(System.currentTimeMillis()) {
-        while (true) {
+    val now by produceState(System.currentTimeMillis(), resumed) {
+        value = System.currentTimeMillis()
+        while (resumed) {
             delay(1000)
             value = System.currentTimeMillis()
         }
@@ -97,7 +99,8 @@ fun StopScreen(
         },
     ) { pad ->
         val st = live.stops[stopId]
-        val data = st?.data
+        // Re-evaluate expiry on the clock tick as well as when a request completes.
+        val data = st?.let { remember(it, now) { it.freshArrivals() } }
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
@@ -107,17 +110,20 @@ fun StopScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             when {
-                data == null && st?.failed == true -> item { Dim("Sin conexión con Stela. Reintentando…", Modifier.padding(8.dp)) }
+                data == null && st?.failed == true -> item { Dim("Sin datos recientes de STELA. Reintentando…", Modifier.padding(8.dp)) }
                 data == null -> item { Dim("Cargando…", Modifier.padding(8.dp)) }
-                data.isEmpty() -> item { Dim("Ningún bus en camino ahora mismo.", Modifier.padding(8.dp)) }
+                data.isEmpty() -> item { Dim("Sin previsiones de llegada ahora mismo.", Modifier.padding(8.dp)) }
                 else -> items(data) { la ->
                     ArrivalCard(net, la, stopId, st.at) { openLine(la.line, stopId) }
                 }
             }
-            val idle = if (data == null || stop == null) emptyList() else net.linesAt(stop).filter { l -> data.none { it.line == l.id } }
+            // The local network is still useful when predictions are unavailable.
+            val idle = if (stop == null) emptyList() else net.linesAt(stop).filter { line ->
+                data.orEmpty().none { it.line == line.id }
+            }
             if (idle.isNotEmpty()) item {
                 Column(Modifier.padding(top = 12.dp, start = 4.dp)) {
-                    Dim("Sin buses ahora")
+                    Dim(if (data == null) "Líneas de esta parada" else "Sin previsión de llegada")
                     FlowRow(
                         Modifier.padding(top = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -130,7 +136,7 @@ fun StopScreen(
             if (st != null && st.at > 0) item {
                 val s = ((now - st.at) / 1000).coerceAtLeast(0)
                 Text(
-                    (if (s < 5) "Actualizado ahora" else "Actualizado hace $s s") + (if (st.failed) " · sin conexión" else ""),
+                    if (data == null) "Última lectura hace $s s" else if (s < 5) "Consultado ahora" else "Consultado hace $s s",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 16.dp, start = 4.dp),

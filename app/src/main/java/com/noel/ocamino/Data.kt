@@ -18,11 +18,25 @@ data class Stop(val id: Int, val name: String, val lat: Double, val lon: Double,
 }
 
 /** One way a line can run ("trayecto"): its stops in order and its street shape, both from the feed. */
-class Route(val id: Int, name: String, val stops: List<Int>, shape: String, stopOf: (Int) -> Stop?) {
+class Route(val id: Int, name: String, val stops: List<Int>, private val shape: String, private val stopOf: (Int) -> Stop?) {
     val name = name.replace("( ", "(").replace(" )", ")").replace(Regex("\\s+"), " ").trim()
     private val parts = this.name.split(" - ").map { p -> p.trim().replaceFirstChar { it.uppercase() } }
     val from get() = parts.first()
     val to get() = parts.last()
+
+    // Line 8's short run is named backwards. Reverse only the label when both
+    // ends are swapped and the stops exactly follow the end of a longer run.
+    internal fun orderedLabel(variants: List<Route>): Route {
+        val backwards = from != to && variants.any { other ->
+            other.stops.size > stops.size && other.from == to &&
+                (from == other.to || from.endsWith(" ${other.to}")) &&
+                other.stops.takeLast(stops.size) == stops
+        }
+        return if (backwards) Route(id, parts.asReversed().joinToString(" - "), stops, shape, stopOf) else this
+    }
+
+    // A terminal can also be the first stop on the way back (or on a loop).
+    fun canBoardAt(stop: Int) = stops.indexOf(stop) in 0 until stops.lastIndex
     val path: RoutePath by lazy {
         val pts = decodePolyline(shape)
         val at = stops.mapNotNull(stopOf).map { GeoPoint(it.lat, it.lon) }
@@ -48,12 +62,13 @@ class Line(val id: Int, val code: String, name: String, val color: Int, val dirs
     fun headingFrom(stop: Int): String {
         if (circular) return title
         val d = directionAt(stop) ?: return title
-        return "→ " + dirs[d].filter { stop in it.stops }.map { it.to }.distinctBy(::norm).take(3).joinToString(" / ")
+        return "→ " + dirs[d].filter { it.canBoardAt(stop) }.distinctBy { it.stops.last() }
+            .map { it.to }.distinctBy(::norm).joinToString(" / ")
     }
 
     /** The direction that leaves from this stop (not one that ends there). */
     fun directionAt(stop: Int): Int? {
-        val out = dirs.indices.filter { d -> dirs[d].any { r -> r.stops.indexOf(stop) in 0 until r.stops.lastIndex } }
+        val out = dirs.indices.filter { d -> dirs[d].any { r -> r.canBoardAt(stop) } }
         return out.singleOrNull() ?: if (circular) 0 else null
     }
 }
@@ -68,7 +83,15 @@ private fun parseColor(hex: String): Int =
     (hex.trim().removePrefix("#").toLongOrNull(16)?.let { (0xFF000000 or it).toInt() }) ?: 0xFF607D8B.toInt()
 
 /** The whole static network: lines, routes and stops. */
-class Network(val lines: List<Line>, val stops: Map<Int, Stop>) {
+class Network(val lines: List<Line>, val stops: Map<Int, Stop>, private val sourceDay: String? = null) {
+    // STELA publishes the next dated snapshot after midnight. If yesterday's file was
+    // downloaded early this morning, retry in an hour instead of keeping it for 24 h.
+    internal fun cacheCurrent(modified: Long, now: Long): Boolean {
+        val today = serviceTime(now).toLocalDate()
+        if (modified > now || serviceTime(modified).toLocalDate() != today) return false
+        return sourceDay == today.toString() || now - modified < 3_600_000L
+    }
+
     private val lineById = lines.associateBy { it.id }
     val sortedLines: List<Line> = lines.sortedWith(
         compareBy<Line>({ it.code.takeWhile(Char::isDigit).toIntOrNull() ?: 999 }, { it.code })
@@ -84,10 +107,12 @@ class Network(val lines: List<Line>, val stops: Map<Int, Stop>) {
         val t = q.trim()
         if (t.isEmpty()) return emptyList()
         if (t.all(Char::isDigit)) {
-            val n = t.trimStart('0')
+            val n = t.map { it.digitToInt() }.joinToString("").trimStart('0')
+            if (n.isEmpty()) return emptyList()
             return stopList.filter { it.id.toString().startsWith(n) }.sortedBy { it.id }.take(minOf(limit, 12))
         }
         val toks = norm(t).split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (toks.isEmpty()) return emptyList()
         return stopList.filter { s -> toks.all { s.key.contains(it) } }
             .sortedWith(compareBy({ if (it.key.startsWith(toks[0])) 0 else 1 }, { it.key }))
             .take(limit)
@@ -116,7 +141,26 @@ class Network(val lines: List<Line>, val stops: Map<Int, Stop>) {
 
     companion object {
         private const val CACHE = "red.json"
-        private const val DAY = 24 * 3600 * 1000L
+
+        // Use the same Santiago area as the vehicle feed. Reject missing fixes and reversed axes.
+        private fun inArea(lat: Double, lon: Double) = lat in 42.5..43.3 && lon in -9.0..-8.0
+
+        // The path is built lazily. Catch truncated or overflowing coordinate pairs before a
+        // network reaches the map. An empty shape already falls back to the ordered stops.
+        private fun checkShape(shape: String) {
+            var width = 0
+            var components = 0
+            for (c in shape) {
+                require(c in '?'..'~' && width < 6) { "Invalid polyline component" }
+                width++
+                if (c < '_') {
+                    components++
+                    width = 0
+                }
+            }
+            require(width == 0 && components % 2 == 0) { "Incomplete polyline" }
+            require(decodePolyline(shape).all { inArea(it.latitude, it.longitude) }) { "Invalid route position" }
+        }
 
         /** Reads the compact format of tools/make_network.py and [compact]. */
         fun parse(text: String): Network {
@@ -125,15 +169,28 @@ class Network(val lines: List<Line>, val stops: Map<Int, Stop>) {
             val sa = root.getJSONArray("stops")
             val stops = (0 until sa.length()).associate { i ->
                 val s = sa.getJSONArray(i)
-                s.getInt(0) to Stop(s.getInt(0), s.getString(1).trim(), s.getDouble(2), s.getDouble(3), s.getJSONArray(4).ints())
+                val stop = Stop(s.getInt(0), s.getString(1).trim(), s.getDouble(2), s.getDouble(3), s.getJSONArray(4).ints().distinct())
+                require(inArea(stop.lat, stop.lon)) { "Invalid stop position for ${stop.id}" }
+                stop.id to stop
             }
+            require(stops.isNotEmpty() && stops.size == sa.length()) { "Missing or duplicate stops" }
             val lines = root.getJSONArray("lines").objects().map { l ->
                 val routes = l.getJSONArray("routes").objects().map { r ->
-                    Route(r.getInt("id"), r.getString("name"), r.getJSONArray("stops").ints(), r.getString("shape"), stops::get)
+                    val ids = r.getJSONArray("stops").ints()
+                    // Circulars visit the same stop twice. Keep each visit aligned with stopM.
+                    require(ids.size >= 2 && ids.all(stops::containsKey)) { "Missing route stops" }
+                    val shape = r.getString("shape")
+                    checkShape(shape)
+                    Route(r.getInt("id"), r.getString("name"), ids, shape, stops::get)
                 }
-                Line(l.getInt("id"), l.getString("code"), l.getString("name"), parseColor(l.getString("bg")), split(routes))
+                require(routes.isNotEmpty() && routes.distinctBy { it.id }.size == routes.size) { "Missing or duplicate routes" }
+                val ordered = routes.map { it.orderedLabel(routes) }
+                Line(l.getInt("id"), l.getString("code"), l.getString("name"), parseColor(l.getString("bg")), split(ordered))
             }
-            return Network(lines, stops)
+            val lineIds = lines.map { it.id }.toSet()
+            require(lines.isNotEmpty() && lineIds.size == lines.size) { "Missing or duplicate lines" }
+            require(stops.values.all { s -> s.lines.all(lineIds::contains) }) { "Unknown line at stop" }
+            return Network(lines, stops, root.optString("fecha").takeIf { it.isNotBlank() })
         }
 
         private fun shared(a: Route, b: Route): Double {
@@ -190,26 +247,41 @@ class Network(val lines: List<Line>, val stops: Map<Int, Stop>) {
                         .put(JSONArray((0 until ls.length()).map { ls.getString(it).toInt() })),
                 )
             }
-            return JSONObject().put("v", 1).put("lines", lines).put("stops", stops).toString()
+            return JSONObject().put("v", 1).put("fecha", d.optString("fecha"))
+                .put("lines", lines).put("stops", stops).toString()
         }
 
-        /** Last downloaded copy if it parses, else the one bundled in the APK. */
+        private fun complete(net: Network) = net.stops.size >= 300 && net.lines.size >= 10
+
+        internal fun readCache(file: File): Network? {
+            if (!file.isFile) return null
+            val net = runCatching { parse(file.readText()) }.getOrNull()
+            if (net != null && complete(net)) return net
+            // Fall back to the APK and allow today's refresh to repair the cache.
+            file.setLastModified(0L)
+            return null
+        }
+
+        /** Last complete download, else the one bundled in the APK. */
         fun load(ctx: Context): Network {
-            val f = File(ctx.filesDir, CACHE)
-            if (f.exists()) runCatching { return parse(f.readText()) }
+            readCache(File(ctx.filesDir, CACHE))?.let { return it }
             return parse(ctx.assets.open(CACHE).bufferedReader().use { it.readText() })
         }
 
-        /** Re-downloads the network once a day (blocking). The new one, or null if not due or not sane. */
-        fun refreshIfStale(ctx: Context): Network? {
+        /** Keep today's complete snapshot or try the network, leaving the fallback intact. */
+        fun refreshIfStale(ctx: Context, current: Network): Network? {
             val f = File(ctx.filesDir, CACHE)
-            if (f.exists() && System.currentTimeMillis() - f.lastModified() < DAY) return null
+            if (f.isFile && current.cacheCurrent(f.lastModified(), System.currentTimeMillis())) return null
             val text = compact(Api.networkJson())
             val net = parse(text)
-            if (net.stops.size < 300 || net.lines.size < 10) return null
-            val tmp = File(ctx.filesDir, "$CACHE.tmp")
-            tmp.writeText(text)
-            tmp.renameTo(f)
+            if (!complete(net)) return null
+            val tmp = File.createTempFile(CACHE, ".tmp", ctx.filesDir)
+            try {
+                tmp.writeText(text)
+                if (!tmp.renameTo(f)) return null
+            } finally {
+                tmp.delete()
+            }
             Log.i("OCamino", "network refreshed: ${net.lines.size} lines, ${net.stops.size} stops")
             return net
         }
@@ -227,6 +299,12 @@ class Known(val short: String, val place: Place, private val words: String) {
     }
 
     companion object {
+        // The planner needs the terminal stop (321), not the centre of the airfield.
+        private val airport = Place("Aeropuerto", "Rosalía de Castro, Lavacolla", 42.89192, -8.42169)
+        private val oldAirport = airport.copy(lat = 42.89633, lon = -8.41514)
+
+        internal fun restore(place: Place) = if (place == oldAirport) airport else place
+
         val all = listOf(
             Known("Estación", Place("Estación de tren y bus", "Estación Intermodal", 42.87065, -8.54592), "intermodal renfe autobuses trenes"),
             Known("Casco histórico", Place("Casco histórico", "Catedral, Praza do Obradoiro", 42.88059, -8.54569), "casco vello zona vella centro"),
@@ -235,13 +313,13 @@ class Known(val short: String, val place: Place, private val words: String) {
             Known("Campus Sur", Place("Campus Sur", "Campus Vida, USC", 42.87600, -8.55900), "universidad universidade facultad"),
             Known("Campus Norte", Place("Campus Norte", "Burgo das Nacións, USC", 42.89122, -8.54472), "universidad universidade facultad auditorio"),
             Known("As Cancelas", Place("Centro Comercial As Cancelas", "Rúa do Vinte e Cinco de Xullo", 42.88924, -8.52647), "tiendas cine"),
-            Known("Aeropuerto", Place("Aeropuerto", "Rosalía de Castro, Lavacolla", 42.89633, -8.41514), "aeroporto avion"),
+            Known("Aeropuerto", airport, "aeroporto avion"),
             Known("Cidade da Cultura", Place("Cidade da Cultura", "Monte Gaiás", 42.87107, -8.52574), "ciudad gaias"),
         )
 
         /** The search's answers with the known places that fit first. */
         fun first(q: String, found: List<Place>): List<Place> =
-            (all.filter { q.isNotBlank() && it.matches(q) }.map { it.place } + found).distinctBy { norm(it.name) }
+            (all.filter { norm(q).isNotBlank() && it.matches(q) }.map { it.place } + found).distinctBy { norm(it.name) }
     }
 }
 
