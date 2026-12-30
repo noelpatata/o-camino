@@ -125,6 +125,8 @@ internal fun SavedRoute.request(lat: Double?, lon: Double?): PlanRequest? {
 class LiveStore {
     val stops = mutableStateMapOf<Int, Live<List<Arrival>>>()
     internal val plans = mutableStateMapOf<PlanRequest, Live<Plan>>()
+    internal var planDay by mutableStateOf(LocalDate.now(Api.MADRID))
+        private set
     private val noStops = mutableStateMapOf<Pair<Double, Double>, LocalDate>()
     var buses by mutableStateOf(Live<List<Bus>>())
         private set
@@ -133,6 +135,12 @@ class LiveStore {
 
     /** Invalidate only changed rows. A stale feed must not turn into a successful empty result. */
     internal fun expireReadings(now: Long) {
+        val day = serviceTime(now).toLocalDate()
+        if (day != planDay) {
+            plans.clear()
+            noStops.clear()
+            planDay = day
+        }
         for ((id, reading) in stops.toMap()) {
             if (reading.failed || reading.data == null) continue
             val valid = reading.freshArrivals(now)
@@ -257,14 +265,15 @@ class LiveStore {
     internal suspend fun followPlans(requests: List<PlanRequest>) {
         plans.keys.retainAll(requests.toSet())
         if (requests.isEmpty()) return
+        val day = planDay
         poll(60_000) {
-            val day = LocalDate.now(Api.MADRID)
-            noStops.entries.removeAll { it.value != day }
             for (r in requests) {
                 if (noStops[r.origin] == day) continue
                 val p = plan(r.origin.first, r.origin.second, r.to, null, day)
+                val received = System.currentTimeMillis()
+                if (serviceTime(received).toLocalDate() != day) return@poll true
                 if (p.exceptionOrNull() !is Api.NoStopsNearOrigin) {
-                    plans[r] = Live(p.getOrNull(), System.currentTimeMillis(), p.isFailure)
+                    plans[r] = Live(p.getOrNull(), received, p.isFailure)
                 }
             }
             true

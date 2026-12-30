@@ -118,4 +118,57 @@ class PlanPagesTest {
         live.stops[321] = reading.copy(failed = true)
         assertNull(liveMinutes(bus, live, now))
     }
+
+    @Test fun savedResultsAreInvalidAtMadridMidnightEvenWhenJustFetched() {
+        val live = LiveStore()
+        val before = Instant.parse("2026-12-30T22:59:50Z").toEpochMilli()
+        val request = PlanRequest(42.89192 to -8.42169, Known.all.first().place)
+        live.expireReadings(before)
+        live.plans[request] = Live(Plan(emptyList(), null), before)
+        live.expireReadings(before + 9_999L)
+        assertTrue(live.plans.containsKey(request))
+        live.expireReadings(before + 10_000L)
+        assertEquals(LocalDate.parse("2026-12-31"), live.planDay)
+        assertFalse(live.plans.containsKey(request))
+    }
+
+    @Test fun anAirportPlanDoesNotMatchTheSameClockTimeTomorrow() {
+        val date = LocalDate.parse("2026-12-30")
+        val raw = """{"salida":{"dia":"2026-12-30","hora":"23:20"},
+            "itinerarios":[{"salida":"23:30","llegada":"23:48","minutos":18,"tramos":[
+              {"modo":"bus","linea":{"codigo":"000002"},"trayecto":20,"desde":{"codigo":"000321"},
+               "hasta":{"codigo":"000691"},"salida":"23:30","llegada":"23:48","minutos":18}
+            ]}]}"""
+        val ride = Api.parsePlan(raw, date).trips.single().legs.single()
+        assertEquals(date, ride.departureDay)
+        org.junit.Assert.assertThrows(IOException::class.java) { Api.parsePlan(raw, date.plusDays(1)) }
+        val first = Instant.parse("2026-12-30T22:25:00Z").toEpochMilli()
+        val live = LiveStore()
+        live.stops[321] = Live(listOf(Arrival(2, 5)), first)
+        assertEquals(5, liveMinutes(ride, live, first))
+        assertFalse(ride.schedulePassed(serviceTime(first)))
+        assertTrue(ride.schedulePassed(serviceTime(first + 40 * 60_000L)))
+        val tomorrow = first + 24 * 60 * 60_000L
+        live.stops[321] = Live(listOf(Arrival(2, 5)), tomorrow)
+        assertNull(liveMinutes(ride, live, tomorrow))
+    }
+
+    @Test fun aMidnightConnectionKeepsItsOwnDay() {
+        val raw = """{"salida":{"dia":"2026-12-30","hora":"23:50"},
+            "itinerarios":[{"salida":"23:55","llegada":"00:48","minutos":53,"tramos":[
+              {"modo":"pie","desde":{},"hasta":{},"salida":"23:55","llegada":"00:08"},
+              {"modo":"bus","linea":{"codigo":"000002"},"desde":{"codigo":"000321"},
+               "hasta":{"codigo":"000691"},"salida":"00:30","llegada":"00:48","minutos":18}
+            ]}]}"""
+        val (walk, ride) = Api.parsePlan(raw).trips.single().legs
+        val midnight = Instant.parse("2026-12-30T23:00:00Z").toEpochMilli()
+        assertEquals(LocalDate.parse("2026-12-30"), walk.departureDay)
+        assertFalse(walk.schedulePassed(serviceTime(midnight)))
+        assertTrue(walk.schedulePassed(serviceTime(midnight + 9 * 60_000L)))
+        assertEquals(LocalDate.parse("2026-12-31"), ride.departureDay)
+        val live = LiveStore()
+        live.stops[321] = Live(listOf(Arrival(2, 30)), midnight)
+        assertEquals(30, liveMinutes(ride, live, midnight))
+        assertFalse(ride.schedulePassed(serviceTime(midnight)))
+    }
 }

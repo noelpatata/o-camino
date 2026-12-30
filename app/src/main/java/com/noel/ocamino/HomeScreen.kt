@@ -110,7 +110,7 @@ fun HomeScreen(
     val shownRoutes = routes.list.map { it.facing(lat, lon) }.distinct()
     val requests = shownRoutes.associateWith { it.request(lat, lon) }
     val searches = requests.values.filterNotNull().distinct()
-    LaunchedEffect(searches, resumed, query.isBlank()) {
+    LaunchedEffect(searches, resumed, query.isBlank(), live.planDay) {
         if (resumed && query.isBlank()) live.followPlans(searches)
     }
     val boards = searches.mapNotNull { request ->

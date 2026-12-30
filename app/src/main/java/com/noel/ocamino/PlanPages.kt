@@ -1,6 +1,22 @@
 package com.noel.ocamino
 
 import java.time.LocalTime
+import java.time.ZonedDateTime
+
+// A one-hour step back can be the end of summer time, not the start of a new day.
+internal fun crossesMidnight(from: String, to: String): Boolean {
+    val first = from.substringBefore(':').toIntOrNull() ?: return false
+    val next = to.substringBefore(':').toIntOrNull() ?: return false
+    return first - next > 12
+}
+
+internal fun Leg.schedulePassed(now: ZonedDateTime): Boolean {
+    val day = departureDay ?: return false
+    val end = runCatching { LocalTime.parse(arrives) }.getOrNull() ?: return day < now.toLocalDate()
+    val arrivalDay = if (crossesMidnight(leaves, arrives)) day.plusDays(1) else day
+    val arrival = arrivalDay.atTime(end).atZone(Api.MADRID).withLaterOffsetAtOverlap()
+    return !now.isBefore(arrival.plusMinutes(1))
+}
 
 internal fun Route.servesLeg(from: Int, to: Int): Boolean {
     val i = stops.indexOf(from)

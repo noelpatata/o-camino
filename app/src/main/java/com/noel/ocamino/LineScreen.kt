@@ -198,6 +198,7 @@ fun LineScreen(
     }
     val local = remember(now / 60_000) { serviceTime(now) }
     val day = local.toLocalDate()
+    val pastTrip = planned?.schedulePassed(local) == true
     val notice = remember(lineId, day) { holidayNotice(lineId, day) }
     var times by remember(lineId, day) { mutableStateOf<Timetable?>(null) }
     var unavailable by remember(lineId, day) { mutableStateOf(false) }
@@ -234,7 +235,7 @@ fun LineScreen(
     val mine = myStopOn(net, route, fix, fromStop)
     val target = mine?.stop
     val selectedVisit = (target ?: fromStop)?.let { route.visitIndex(it, planned) }
-    val tripMinutes = if (planned != null && selectedVisit != null && target == planned.fromStop) {
+    val tripMinutes = if (!pastTrip && planned != null && selectedVisit != null && target == planned.fromStop) {
         line.minutesAtVisit(route, selectedVisit, dir, planned, live, now)
     } else null
     // With no trip, a repeated pole still has a useful stop-level prediction in the header.
@@ -327,6 +328,7 @@ fun LineScreen(
                 fromStop != null && !route.canBoardAt(fromStop) -> EtaNote("Fin de recorrido en la parada $fromStop")
                 planned == null && target != null && line.directionAt(target) != dir -> EtaNote("No se indica el sentido en esta parada")
                 planned != null && plannedRoute !== route -> EtaNote("Este recorrido no coincide con el viaje")
+                pastTrip -> EtaNote("Ya pasó la hora prevista de llegada. Vuelve a consultar el viaje.")
                 planned != null && !line.allBranchesReach(planned) ->
                     EtaNote("Salida prevista: ${planned.leaves}. Confirma el destino del bus.")
                 planned != null && tripMinutes == null ->

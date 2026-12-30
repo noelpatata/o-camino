@@ -331,8 +331,15 @@ fun liveMinutes(l: Leg, live: LiveStore, now: Long = System.currentTimeMillis())
     val reading = l.fromStop?.let { live.stops[it] } ?: return null
     val m = reading.freshArrivals(now)?.firstOrNull { it.line == l.line }?.minutes ?: return null
     // Use the same instant as the stop card, even after the clock ticks over to the next minute.
-    val arrival = serviceTime(reading.at + m * 60_000L).toLocalTime()
-    return m.takeIf { matchesDeparture(arrival, l.leaves) }
+    val arrival = serviceTime(reading.at + m * 60_000L)
+    val day = l.departureDay ?: return m.takeIf { matchesDeparture(arrival.toLocalTime(), l.leaves) }
+    val planned = runCatching { day.atTime(LocalTime.parse(l.leaves)) }.getOrNull() ?: return null
+    // A clock time can occur twice in October. Neither occurrence is a bus on another day.
+    return m.takeIf {
+        Api.MADRID.rules.getValidOffsets(planned).any { offset ->
+            abs(planned.toEpochSecond(offset) / 60 - arrival.toEpochSecond() / 60) <= 5
+        }
+    }
 }
 
 fun sameBus(now: LocalTime, liveMinutes: Int, planned: String): Boolean =

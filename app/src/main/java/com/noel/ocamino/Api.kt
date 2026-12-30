@@ -34,7 +34,7 @@ data class Place(val name: String, val detail: String, val lat: Double, val lon:
 data class Leg(
     val line: Int?, val towards: String, val fromStop: Int?, val fromName: String, val toName: String,
     val leaves: String, val arrives: String, val minutes: Int, val meters: Int, val stops: Int,
-    val routeId: Int? = null, val toStop: Int? = null,
+    val routeId: Int? = null, val toStop: Int? = null, val departureDay: LocalDate? = null,
 )
 
 data class Trip(val leaves: String, val arrives: String, val minutes: Int, val legs: List<Leg>)
@@ -216,18 +216,27 @@ object Api {
     ): Plan {
         val q = "desde=${enc("c:$fromLat,$fromLon")}&hasta=${enc("c:${to.lat},${to.lon}")}" +
             if (at == null) "" else "&dia=$day&hora=${enc(at)}"
-        return parsePlan(fetch("$SITE/wp-json/timebus/v1/planificar?$q", planner = true))
+        return parsePlan(fetch("$SITE/wp-json/timebus/v1/planificar?$q", planner = true), day)
     }
 
-    fun parsePlan(text: String): Plan {
+    fun parsePlan(text: String, requestedDay: LocalDate? = null): Plan {
         val root = JSONObject(text)
+        val query = root.optJSONObject("salida")
+        val day = query?.optString("dia")?.takeIf { it.isNotBlank() }?.let(LocalDate::parse) ?: requestedDay
+        if (requestedDay != null && day != requestedDay) throw IOException("Plan for a different day")
         val a = root.getJSONArray("itinerarios")
         val trips = (0 until a.length()).map { i ->
             val t = a.getJSONObject(i)
             val legs = t.getJSONArray("tramos")
+            var departure = day
+            var previous = query?.optString("hora").orEmpty()
             Trip(t.getString("salida"), t.getString("llegada"), t.getInt("minutos"), (0 until legs.length()).map { j ->
                 val l = legs.getJSONObject(j)
                 val from = l.getJSONObject("desde")
+                val leaves = l.optString("salida")
+                // The query is dated, but the legs are only HH:mm, including overnight transfers.
+                if (crossesMidnight(previous, leaves)) departure = departure?.plusDays(1)
+                previous = leaves
                 Leg(
                     line = if (l.getString("modo") == "bus") l.getJSONObject("linea").getString("codigo").toInt() else null,
                     routeId = l.optString("trayecto").toIntOrNull(),
@@ -236,7 +245,7 @@ object Api {
                     fromStop = from.optString("codigo").toIntOrNull(),
                     fromName = from.optString("nombre"),
                     toName = l.getJSONObject("hasta").optString("nombre"),
-                    leaves = l.optString("salida"), arrives = l.optString("llegada"),
+                    leaves = leaves, arrives = l.optString("llegada"), departureDay = departure,
                     minutes = l.optInt("minutos"), meters = l.optInt("metros"),
                     // The feed lists the stops in between; he counts the one he gets off at too.
                     stops = (l.optJSONArray("paradas")?.length() ?: 0) + 1,
