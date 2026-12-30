@@ -28,6 +28,7 @@ import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.hypot
 
 private const val ME = 0xFF1E88E5.toInt()
 private const val STOP_RING = 0xFF455A64.toInt()
@@ -45,6 +46,20 @@ fun strokeColor(c: Int): Int {
     if (onColorArgb(c) == 0xFFFFFFFF.toInt()) return c
     fun d(s: Int) = ((c shr s and 0xFF) * 0.62).toInt() shl s
     return 0xFF000000.toInt() or d(16) or d(8) or d(0)
+}
+
+/** Visit markers in paint order. The top visible hit wins, otherwise use the nearest within 24 dp. */
+internal class MapTap<T> {
+    private var nearest = 24f
+    var selected: T? = null
+        private set
+
+    fun consider(distanceDp: Float, radiusDp: Float, marker: T) {
+        if (distanceDp <= radiusDp) nearest = 0f
+        else if (distanceDp <= nearest) nearest = distanceDp
+        else return
+        selected = marker
+    }
 }
 
 /** Stops as rings and buses as badges, over the route. */
@@ -129,31 +144,36 @@ private class BusOverlay(ctx: Context) : Overlay() {
         drawCircle(x, y, r, ring)
     }
 
+    private inline fun visibleStops(map: MapView, visit: (Stop, GeoPoint, Float) -> Unit) {
+        val zoom = map.zoomLevelDouble
+        if (zoom < stopsFromZoom) return
+        val box = map.boundingBox.increaseByScale(1.1f)
+        for (s in stops) {
+            val g = GeoPoint(s.lat, s.lon)
+            if (box.contains(g)) visit(s, g, if (s.id == highlight) 7f else if (zoom < 14) 3f else 4.5f)
+        }
+    }
+
+    // The other way first, underneath; the bus coming to him last, on top.
+    private fun drawOrder() = tracks.values.sortedWith(compareBy({ dir == null || it.bus.dir == dir }, { it.bus.id == focusBus }, { it.bus.id }))
+
+    private fun badgeRadius(b: Bus) = if (dir != null && b.dir != dir) 9f else if (codes) 12f else 14f
+
     override fun draw(c: Canvas, map: MapView, shadow: Boolean) {
         if (shadow) return
         val pj = map.projection
-        val zoom = map.zoomLevelDouble
-        if (zoom >= stopsFromZoom) {
-            val box = map.boundingBox.increaseByScale(1.1f)
-            for (s in stops) {
-                val g = GeoPoint(s.lat, s.lon)
-                if (!box.contains(g)) continue
-                pj.toPixels(g, p)
-                val hl = s.id == highlight
-                val r = (if (hl) 7f else if (zoom < 14) 3f else 4.5f) * dp
-                c.dot(p.x.toFloat(), p.y.toFloat(), r, if (hl) color else -1, color, 2.5f * dp)
-            }
+        visibleStops(map) { s, g, radius ->
+            pj.toPixels(g, p)
+            c.dot(p.x.toFloat(), p.y.toFloat(), radius * dp, if (s.id == highlight) color else -1, color, 2.5f * dp)
         }
-        // The other way first, underneath; the bus coming to him last, on top.
-        val order = tracks.values.sortedWith(compareBy({ dir == null || it.bus.dir == dir }, { it.bus.id == focusBus }, { it.bus.id }))
-        for (t in order) {
+        for (t in drawOrder()) {
             val b = t.bus
             pj.toPixels(place(t), p)
             val x = p.x.toFloat()
             val y = p.y.toFloat()
             val faded = dir != null && b.dir != dir
             val bg = if (faded) (b.line.color and 0x00FFFFFF) or 0x99000000.toInt() else b.line.color
-            val r = (if (faded) 9f else if (codes) 12f else 14f) * dp
+            val r = badgeRadius(b) * dp
             if (b.id == focusBus) {
                 ring.color = ME
                 ring.strokeWidth = 3.5f * dp
@@ -199,21 +219,21 @@ private class BusOverlay(ctx: Context) : Overlay() {
 
     override fun onSingleTapConfirmed(e: MotionEvent, map: MapView): Boolean {
         val pj = map.projection
-        fun far(g: GeoPoint): Float {
+        fun distanceDp(g: GeoPoint): Float {
             pj.toPixels(g, p)
-            return (p.x - e.x) * (p.x - e.x) + (p.y - e.y) * (p.y - e.y)
+            return hypot(p.x - e.x, p.y - e.y) / dp
         }
-        val reach = (24 * dp) * (24 * dp)
+        val tap = MapTap<() -> Unit>()
+        visibleStops(map) { s, g, radius ->
+            tap.consider(distanceDp(g), radius + 1.25f) { onStop(s.id) }
+        }
         onBus?.let { open ->
-            tracks.values.minByOrNull { far(it.point) }?.takeIf { far(it.point) < reach }?.let {
-                open(it.bus)
-                return true
+            for (t in drawOrder()) {
+                tap.consider(distanceDp(t.point), badgeRadius(t.bus) + 1f) { open(t.bus) }
             }
         }
-        if (map.zoomLevelDouble < stopsFromZoom) return false
-        val hit = stops.minByOrNull { far(GeoPoint(it.lat, it.lon)) } ?: return false
-        if (far(GeoPoint(hit.lat, hit.lon)) > reach) return false
-        onStop(hit.id)
+        val action = tap.selected ?: return false
+        action()
         return true
     }
 }
@@ -222,7 +242,11 @@ private class MapParts(val map: MapView, val route: Polyline, val other: Polylin
 
 /** A stop selected on this route can be far from the phone, e.g. when planning the return trip. */
 internal fun mapFocus(net: Network, route: Route?, highlight: Int?, me: GeoPoint?): GeoPoint? {
-    if (route != null && highlight != null && highlight in route.stops) {
+    // Keep the city view in Santiago when the rider is away from the network, as on Home.
+    if (route == null) return me?.takeIf { p ->
+        net.stopList.any { distanceM(p.latitude, p.longitude, it.lat, it.lon) <= 3000 }
+    }
+    if (highlight != null && highlight in route.stops) {
         net.stop(highlight)?.let { return GeoPoint(it.lat, it.lon) }
     }
     return me
@@ -317,7 +341,7 @@ fun BusMap(
     }
     // Key on availability so a moving nearest stop or GPS returning to a selected stop
     // doesn't undo the rider's pan and zoom.
-    val focus = mapFocus(net, route, highlight, me)
+    val focus = remember(net, route, highlight, me) { mapFocus(net, route, highlight, me) }
     DisposableEffect(map, route, focus != null) {
         var pending: MapView.OnFirstLayoutListener? = null
         if (route == null) {

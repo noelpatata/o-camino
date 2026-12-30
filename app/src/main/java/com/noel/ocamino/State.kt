@@ -94,6 +94,19 @@ class Bus(val id: Int, val line: Line, val dir: Int, val route: Route?, val m: D
     val point get() = GeoPoint(v.lat, v.lon)
 }
 
+/** Keep a genuinely empty response distinct from one where every reading has expired. */
+private inline fun <T> Live<List<T>>.freshRows(now: Long, sourceAt: (T) -> Long): List<T>? {
+    val rows = fresh(now) ?: return null
+    if (rows.all { sourceIsFresh(sourceAt(it), now) }) return rows
+    return rows.filter { sourceIsFresh(sourceAt(it), now) }.takeIf { it.isNotEmpty() }
+}
+
+internal fun Live<List<Arrival>>.freshArrivals(now: Long = System.currentTimeMillis()) =
+    freshRows(now) { it.sourceAt ?: at }
+
+internal fun Live<List<Bus>>.freshBuses(now: Long = System.currentTimeMillis()) =
+    freshRows(now) { it.v.fixAt }
+
 /** Resolve “where I am” before looking up a saved trip, including its live boarding stop. */
 internal data class PlanRequest(val origin: Pair<Double, Double>, val to: Place)
 
@@ -111,6 +124,19 @@ class LiveStore {
         private set
     private val timetables = mutableMapOf<Int, Pair<LocalDate, Live<Timetable>>>()
     private var nextId = 1
+
+    /** Invalidate only changed rows. A stale feed must not turn into a successful empty result. */
+    internal fun expireReadings(now: Long) {
+        for ((id, reading) in stops.toMap()) {
+            if (reading.failed || reading.data == null) continue
+            val valid = reading.freshArrivals(now)
+            if (valid !== reading.data) stops[id] = reading.copy(data = valid, failed = valid == null)
+        }
+        if (!buses.failed && buses.data != null) {
+            val valid = buses.freshBuses(now)
+            if (valid !== buses.data) buses = buses.copy(data = valid, failed = valid == null)
+        }
+    }
 
     private suspend fun <T> fetch(what: String, block: () -> T): Result<T> = try {
         Result.success(withContext(Dispatchers.IO) { block() })
@@ -148,7 +174,7 @@ class LiveStore {
     suspend fun followBuses(net: Network) = poll(5_000) {
         val r = fetch("vehicles") { Api.vehicles() }
         r.onSuccess { list ->
-            val old = buses.fresh().orEmpty()
+            val old = buses.freshBuses().orEmpty()
             buses = Live(withContext(Dispatchers.Default) { follow(net, list, old) }, System.currentTimeMillis())
         }.onFailure { buses = buses.copy(failed = true) }
         r.isSuccess

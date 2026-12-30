@@ -128,7 +128,9 @@ fun HomeScreen(
     val searching = query.isNotBlank()
     var places by remember { mutableStateOf(emptyList<Place>()) }
     var searchingPlaces by remember { mutableStateOf(false) }
+    var placeSearchFailed by remember { mutableStateOf(false) }
     LaunchedEffect(query) {
+        placeSearchFailed = false
         val q = query.trim()
         if (q.length < 3 || q.all(Char::isDigit)) {
             places = emptyList()
@@ -138,7 +140,9 @@ fun HomeScreen(
         places = Known.first(q, emptyList())
         searchingPlaces = true
         delay(350) // until he stops typing
-        places = Known.first(q, live.places(q).getOrDefault(emptyList())).take(5)
+        val result = live.places(q)
+        placeSearchFailed = result.isFailure
+        places = Known.first(q, result.getOrDefault(emptyList())).take(5)
         searchingPlaces = false
     }
     val listState = remember(searching) { LazyListState() }
@@ -161,7 +165,14 @@ fun HomeScreen(
                 items(places) { p -> PlaceRow(p) { openPlan(null, p) } }
                 val lines = net.searchLines(query)
                 val stops = net.searchStops(query)
-                if (lines.isEmpty() && stops.isEmpty() && places.isEmpty()) item { Dim(if (searchingPlaces) "Buscando…" else "Nada con \"${query.trim()}\"", Modifier.padding(16.dp)) }
+                if (lines.isEmpty() && stops.isEmpty() && places.isEmpty()) item {
+                    val message = when {
+                        searchingPlaces -> "Buscando…"
+                        placeSearchFailed -> "No se ha podido buscar el lugar."
+                        else -> "Nada con \"${query.trim()}\""
+                    }
+                    Dim(message, Modifier.padding(16.dp))
+                }
                 if (lines.isNotEmpty()) item { SectionTitle("Líneas") }
                 items(lines, key = { "l${it.id}" }) { line ->
                     Row(
@@ -359,7 +370,7 @@ fun StopCard(net: Network, stop: Stop, live: LiveStore, distance: Int?, onClick:
             )
             Spacer(Modifier.height(8.dp))
             val st = live.stops[stop.id]
-            val data = st?.fresh()
+            val data = st?.freshArrivals()
             when {
                 data == null && st?.failed == true -> Dim("Sin datos recientes")
                 data == null -> Dim("Cargando…")

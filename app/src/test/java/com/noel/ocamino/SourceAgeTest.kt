@@ -4,9 +4,11 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.io.IOException
 import java.time.Instant
 
@@ -35,10 +37,46 @@ class SourceAgeTest {
             "2026-12-31T00:01:00", "2026-12-31T00:01:00.001", "?", null,
         )
         val lines = listOf(2, 3, 4)
-        assertEquals(lines.map { 321 to Arrival(it, 40) }, Api.parseArrivals(feed(false, *times), now))
+        val timestamps = listOf(now - 180_000L, now - 125_000L, now + 60_000L)
+        val arrivals = lines.zip(timestamps) { line, at -> 321 to Arrival(line, 40, at) }
+        assertEquals(arrivals, Api.parseArrivals(feed(false, *times), now))
         val buses = Api.parseVehicles(feed(true, *times), now)
         assertEquals(lines, buses.map { it.line })
-        assertEquals(listOf(now - 180_000L, now - 125_000L, now + 60_000L), buses.map { it.fixAt })
+        assertEquals(timestamps, buses.map { it.fixAt })
+    }
+
+    @Test fun airportReadingExpiresBetweenPolls() {
+        // STELA's 06:35:08 response for stop 321 was already 176 seconds old in Madrid.
+        val received = epoch("2026-12-30T05:35:08Z")
+        val raw = """{"data":{"tiempos":[
+            {"codigoParada":"000321","codigoLinea":"000002","minutos":2,"fechaTiempos":"2026-12-30T06:32:12"}
+        ]}}"""
+        val reading = Live(Api.parseStopArrivals(raw, listOf(321), received).getValue(321), received)
+        val expected = listOf(Arrival(2, 2, received - 176_000L))
+        assertEquals(expected, reading.freshArrivals(received))
+        assertEquals(expected, reading.freshArrivals(received + 4_000L))
+        assertNull(reading.freshArrivals(received + 4_001L))
+        assertNull(reading.freshArrivals(received + 5_000L))
+    }
+
+    @Test fun cachedReadingsExpireIndividuallyAndStillRespectPollAge() {
+        val times = arrayOf("2026-12-30T23:57:04", "2026-12-31T00:00:00")
+        val predictions = Api.parseStopArrivals(feed(false, *times), listOf(321, 322), now)
+        val arrivals = Live(predictions.getValue(321), now)
+        assertEquals(listOf(Arrival(2, 40, now)), arrivals.freshArrivals(now + 5_000L))
+        assertNull(arrivals.copy(failed = true).freshArrivals(now))
+        assertNull(arrivals.freshArrivals(now + 60_000L))
+        assertEquals(emptyList<Arrival>(), Live(predictions.getValue(322), now).freshArrivals(now + 5_000L))
+
+        val net = Network.parse(File("src/main/assets/red.json").readText())
+        val vehicles = Api.parseVehicles(feed(true, *times), now)
+        val buses = Live(LiveStore().follow(net, vehicles, emptyList()), now)
+        assertEquals(vehicles, buses.freshBuses(now + 4_000L)?.map { it.v })
+        assertEquals(listOf(vehicles.last()), buses.freshBuses(now + 5_000L)?.map { it.v })
+        assertNull(buses.copy(data = buses.data?.take(1)).freshBuses(now + 5_000L))
+        assertNull(buses.copy(failed = true).freshBuses(now))
+        assertNull(buses.freshBuses(now + 60_000L))
+        assertEquals(emptyList<Bus>(), buses.copy(data = emptyList()).freshBuses(now))
     }
 
     @Test fun emptyIsSuccessfulButStaleAndInvalidAreDistinctFailures() {
@@ -71,7 +109,7 @@ class SourceAgeTest {
         add(325, stale, 0)
         add(325, fresh, 7)
         val result = Api.parseStopArrivals(payload.toString(), stops, now)
-        assertEquals(mapOf(324 to empty, 325 to listOf(Arrival(6, 7))), result)
+        assertEquals(mapOf(324 to empty, 325 to listOf(Arrival(6, 7, now))), result)
     }
 
     @Test fun repeatedHourUsesTheOccurrenceClosestToReceipt() {
@@ -98,5 +136,34 @@ class SourceAgeTest {
         assertEquals(Api.parseVehicles(buses), Api.parseVehicles(buses, receipt))
         assertThrows(IOException::class.java) { Api.parseArrivals(stops, now) }
         assertThrows(IOException::class.java) { Api.parseVehicles(buses, now) }
+    }
+
+    @Test fun expiryKeepsOtherLinesAndDoesNotConfuseUnavailableWithNoDepartures() {
+        val live = LiveStore()
+        val old = Arrival(2, 4, now - 176_000L)
+        val recent = Arrival(24, 32, now - 10_000L)
+        live.stops[1] = Live(listOf(old, recent), now)
+        live.stops[2] = Live(listOf(old), now)
+        live.stops[3] = Live(emptyList(), now)
+        live.expireReadings(now + 5_000L)
+        assertEquals(Live(listOf(recent), now), live.stops[1])
+        assertEquals(Live<List<Arrival>>(null, now, failed = true), live.stops[2])
+        assertEquals(Live(emptyList<Arrival>(), now), live.stops[3])
+        live.expireReadings(now + 60_000L)
+        assertTrue(live.stops.values.all { it.failed && it.data == null })
+    }
+
+    @Test fun matchTheDepartureAtReceiptAcrossMinuteAndDaylightSavingBoundaries() {
+        val live = LiveStore()
+        val trip = Leg(2, "Aeropuerto", 691, "Hórreo", "Aeropuerto", "21:04", "21:22", 18, 0, 2, 21, 321)
+        val poll = epoch("2026-12-30T19:47:59Z")
+        live.stops[691] = Live(listOf(Arrival(2, 11)), poll)
+        // 20:58 at the stop, six minutes before this trip, even after the clock reads 20:48.
+        assertNull(liveMinutes(trip, live, poll))
+        assertNull(liveMinutes(trip, live, poll + 2_000L))
+        assertEquals(11, liveMinutes(trip.copy(leaves = "21:03"), live, poll + 2_000L))
+        val spring = epoch("2026-03-29T00:58:00Z")
+        live.stops[691] = Live(listOf(Arrival(2, 4)), spring)
+        assertEquals(4, liveMinutes(trip.copy(leaves = "03:02"), live, spring))
     }
 }

@@ -100,7 +100,7 @@ fun StopScreen(
     ) { pad ->
         val st = live.stops[stopId]
         // Re-evaluate expiry on the clock tick as well as when a request completes.
-        val data = st?.let { remember(it, now) { it.fresh() } }
+        val data = st?.let { remember(it, now) { it.freshArrivals() } }
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(

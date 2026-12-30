@@ -65,15 +65,15 @@ fun PlanScreen(
     live: LiveStore,
     resumed: Boolean,
     onBack: () -> Unit,
+    onOriginChange: (Place?) -> Unit,
     openLine: (Leg) -> Unit,
 ) {
     val granted = Locator.granted(LocalContext.current)
-    var typed by remember(start, to) { mutableStateOf(start) }
     var choosing by remember(start, to) { mutableStateOf(false) }
-    val fix = rememberFix(resumed && granted && (typed == null || choosing))
+    val fix = rememberFix(resumed && granted && (start == null || choosing))
     val here = fix?.takeIf { granted && distanceM(it.latitude, it.longitude, 42.8782, -8.5448) < 20_000 }
     // ~100 m steps, so GPS jitter doesn't ask again.
-    val from = typed?.let { it.lat to it.lon } ?: here?.let { Math.round(it.latitude * 1000) / 1000.0 to Math.round(it.longitude * 1000) / 1000.0 }
+    val from = start?.let { it.lat to it.lon } ?: here?.let { Math.round(it.latitude * 1000) / 1000.0 to Math.round(it.longitude * 1000) / 1000.0 }
     // Keep the picker open if a GPS fix arrives while the passenger is typing.
     LaunchedEffect(resumed, from, granted, fix != null, choosing) {
         if (!resumed || from != null || choosing) return@LaunchedEffect
@@ -131,7 +131,7 @@ fun PlanScreen(
                         Text("A ${to.name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                "Desde " + (typed?.name ?: "donde estás"),
+                                "Desde " + (start?.name ?: "donde estás"),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -148,7 +148,7 @@ fun PlanScreen(
                     }
                 },
                 actions = {
-                    val r = SavedRoute(typed, to)
+                    val r = SavedRoute(start, to)
                     val saved = routes.find(r) != null
                     IconButton(onClick = { routes.toggle(r) }) {
                         Icon(
@@ -169,7 +169,7 @@ fun PlanScreen(
         ) {
             if (choosing) {
                 item {
-                    PlacePicker(live, "¿Desde dónde sales?", "Desde donde estoy".takeIf { here != null }) { typed = it; choosing = false }
+                    PlacePicker(live, "¿Desde dónde sales?", "Desde donde estoy".takeIf { here != null }) { onOriginChange(it); choosing = false }
                 }
                 return@LazyColumn
             }
@@ -328,12 +328,18 @@ internal fun Line.minutesForTrip(leg: Leg, live: LiveStore, now: Long = System.c
 
 /** Real minutes for the bus the plan means: only if the live one is close to its timetable time. */
 fun liveMinutes(l: Leg, live: LiveStore, now: Long = System.currentTimeMillis()): Int? {
-    val m = l.fromStop?.let { live.stops[it] }?.fresh(now)?.firstOrNull { it.line == l.line }?.minutes ?: return null
-    return m.takeIf { sameBus(serviceTime(now).toLocalTime(), it, l.leaves) }
+    val reading = l.fromStop?.let { live.stops[it] } ?: return null
+    val m = reading.freshArrivals(now)?.firstOrNull { it.line == l.line }?.minutes ?: return null
+    // Use the same instant as the stop card, even after the clock ticks over to the next minute.
+    val arrival = serviceTime(reading.at + m * 60_000L).toLocalTime()
+    return m.takeIf { matchesDeparture(arrival, l.leaves) }
 }
 
-fun sameBus(now: LocalTime, liveMinutes: Int, planned: String): Boolean {
+fun sameBus(now: LocalTime, liveMinutes: Int, planned: String): Boolean =
+    matchesDeparture(now.plusMinutes(liveMinutes.toLong()), planned)
+
+private fun matchesDeparture(arrival: LocalTime, planned: String): Boolean {
     val p = runCatching { LocalTime.parse(planned) }.getOrNull() ?: return false
-    val d = abs((now.toSecondOfDay() / 60 + liveMinutes) % 1440 - p.toSecondOfDay() / 60)
+    val d = abs(arrival.toSecondOfDay() / 60 - p.toSecondOfDay() / 60)
     return minOf(d, 1440 - d) <= 5
 }

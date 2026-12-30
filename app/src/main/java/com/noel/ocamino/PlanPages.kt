@@ -7,6 +7,19 @@ internal fun Route.servesLeg(from: Int, to: Int): Boolean {
     return i in 0 until stops.lastIndex && to in stops.subList(i + 1, stops.size)
 }
 
+/** One pole can appear twice. The trip's stop count includes the alighting stop. */
+internal fun Route.visitIndex(stop: Int, planned: Leg? = null): Int? {
+    val first = stops.indexOf(stop)
+    if (first < 0) return null
+    if (first == stops.lastIndexOf(stop)) return first
+    // A loop's final visit is for alighting only.
+    val visits = (first until stops.lastIndex).filter { stops[it] == stop }
+    if (visits.size == 1) return first
+    if (planned == null || planned.routeId != id || planned.fromStop != stop ||
+        planned.toStop == null || planned.stops <= 0) return null
+    return visits.singleOrNull { stops.getOrNull(it + planned.stops) == planned.toStop }
+}
+
 // The stop feed has no trip ID. Do not promise the next bus goes to a particular branch.
 internal fun Line.allBranchesReach(leg: Leg): Boolean {
     val from = leg.fromStop ?: return false

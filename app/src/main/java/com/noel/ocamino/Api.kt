@@ -11,8 +11,15 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 
-/** The next bus of a line at a stop. The feed gives one per line. */
-data class Arrival(val line: Int, val minutes: Int)
+/** STELA supplies the wait in minutes. Only archived readings can omit the prediction time. */
+data class Arrival(val line: Int, val minutes: Int, val sourceAt: Long? = null)
+
+private const val MAX_SOURCE_AGE_MS = 180_000L
+private const val MAX_CLOCK_SKEW_MS = 60_000L
+
+// The feed can lag by over two minutes. Apply the same bounds at receipt and while cached.
+internal fun sourceIsFresh(sourceAt: Long, now: Long) =
+    sourceAt in (now - MAX_SOURCE_AGE_MS)..(now + MAX_CLOCK_SKEW_MS)
 
 /** A bus as its GPS reported it at [fixAt]. The feed gives no bus number; [sense] is 1 or 2 for the way it runs. */
 data class Vehicle(
@@ -101,13 +108,13 @@ object Api {
 
     private fun JSONArray.arrivals(now: Long?, failIfAllRejected: Boolean = true): List<Pair<Int, Arrival>> {
         // fechaTiempos dates the prediction. The operator already supplies the wait in minutos.
-        return readings("fechaTiempos", now, failIfAllRejected) { o, _ ->
+        return readings("fechaTiempos", now, failIfAllRejected) { o, at ->
             val line = o.optString("codigoLinea").toIntOrNull() ?: return@readings null
             val stop = o.stopCode() ?: return@readings null
             // A missing prediction is not a bus arriving now. Negative readings
             // do occur in the live feed for a bus already at the stop.
             val minutes = o.optString("minutos").toIntOrNull() ?: return@readings null
-            stop to Arrival(line, minutes.coerceAtLeast(0))
+            stop to Arrival(line, minutes.coerceAtLeast(0), at)
         }
     }
 
@@ -147,8 +154,7 @@ object Api {
                     invalid = true
                     return@mapNotNull null
                 }
-                // The feed can lag by over two minutes. Allow some clock skew in the other direction.
-                if (at !in (now - 180_000L)..(now + 60_000L)) {
+                if (!sourceIsFresh(at, now)) {
                     stale = true
                     return@mapNotNull null
                 }

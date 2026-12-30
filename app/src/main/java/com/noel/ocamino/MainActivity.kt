@@ -34,7 +34,9 @@ sealed interface Screen {
     data class PlanPage(val from: Place?, val to: Place) : Screen
     data object NewRoute : Screen
     data class StopPage(val id: Int) : Screen
-    data class LinePage(val id: Int, val stop: Int?, val leg: Leg? = null) : Screen
+    data class LinePage(
+        val id: Int, val stop: Int?, val leg: Leg? = null, val bus: BusSelection? = null,
+    ) : Screen
 }
 
 class MainActivity : ComponentActivity() {
@@ -81,6 +83,13 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun App(net: Network, favs: Favourites, routes: SavedRoutes, live: LiveStore, resumed: Boolean) {
     val stack = remember { mutableStateListOf<Screen>(Screen.Home) }
+    // A prediction can expire between polls, including while the next request is in flight.
+    LaunchedEffect(live, resumed) {
+        while (resumed) {
+            live.expireReadings(System.currentTimeMillis())
+            delay(1_000)
+        }
+    }
     var query by rememberSaveable { mutableStateOf("") }
     BackHandler(enabled = stack.size > 1) { stack.removeAt(stack.lastIndex) }
     val back = { if (stack.size > 1) stack.removeAt(stack.lastIndex) }
@@ -98,8 +107,14 @@ fun App(net: Network, favs: Favourites, routes: SavedRoutes, live: LiveStore, re
             openMap = { stack.add(Screen.CityMap) },
         )
         Screen.AllLines -> LinesScreen(net, onBack = { back() }, openLine = { openLine(it, null) })
-        Screen.CityMap -> CityMapScreen(net, live, resumed, onBack = { back() }, openStop = openStop, openLine = { openLine(it, null) })
-        is Screen.PlanPage -> PlanScreen(net, s.from, s.to, routes, live, resumed, onBack = { back() }) { leg ->
+        Screen.CityMap -> CityMapScreen(net, live, resumed, onBack = { back() }, openStop = openStop) { bus ->
+            stack.add(Screen.LinePage(bus.line.id, null, bus = BusSelection(bus.dir, bus.route?.id)))
+        }
+        is Screen.PlanPage -> PlanScreen(
+            net, s.from, s.to, routes, live, resumed, onBack = { back() },
+            // The origin belongs to this journey, even while a child line page is visible.
+            onOriginChange = { origin -> stack[stack.lastIndex] = s.copy(from = origin) },
+        ) { leg ->
             leg.line?.let { stack.add(Screen.LinePage(it, leg.fromStop, leg)) }
         }
         Screen.NewRoute -> NewRouteScreen(live, onBack = { back() }) { r ->
@@ -107,7 +122,10 @@ fun App(net: Network, favs: Favourites, routes: SavedRoutes, live: LiveStore, re
             back()
         }
         is Screen.StopPage -> StopScreen(net, s.id, favs, live, resumed, onBack = { back() }, openLine = openLine)
-        is Screen.LinePage -> LineScreen(net, s.id, s.stop, live, resumed, onBack = { back() }, openStop = openStop, planned = s.leg)
+        is Screen.LinePage -> LineScreen(
+            net, s.id, s.stop, live, resumed, onBack = { back() }, openStop = openStop,
+            planned = s.leg, selectedBus = s.bus,
+        )
     }
 }
 

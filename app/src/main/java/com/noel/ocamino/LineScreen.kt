@@ -86,6 +86,19 @@ internal fun nextVariant(
     times[route.id]?.firstOrNull { it >= clock }?.let { route to it }
 }.minByOrNull { it.second }
 
+/** The feed has one ETA per pole and line. Only a matching trip can resolve a shared direction. */
+internal fun Line.minutesAtVisit(
+    route: Route, index: Int, dir: Int, planned: Leg?, live: LiveStore, now: Long,
+): Int? {
+    val stop = route.stops[index]
+    if (index == route.stops.lastIndex || route.visitIndex(stop, planned) != index) return null
+    if (planned != null && planned.fromStop == stop) {
+        return if (plannedRoute(planned) === route) minutesForTrip(planned, live, now) else null
+    }
+    if (directionAt(stop) != dir) return null
+    return live.stops[stop]?.freshArrivals(now)?.firstOrNull { it.line == id }?.minutes
+}
+
 /** On foot to a stop [m] metres away as the crow flies: streets add ~30 %, 80 m a minute. */
 fun walkMinutes(m: Int?): Int = if (m == null || m <= 40) 0 else ceil(m * 1.3 / 80.0).toInt()
 
@@ -138,6 +151,17 @@ fun rememberFix(resumed: Boolean): Location? {
     return fix?.takeIf(::recent)
 }
 
+/** Remember the tapped bus's direction without retaining a location from an old fleet update. */
+data class BusSelection(val dir: Int, val routeId: Int?) {
+    fun routeOn(line: Line) = line.dirs.getOrNull(dir)?.firstOrNull { it.id == routeId }
+}
+
+internal fun Line.initialDirection(stop: Int?, planned: Route?, bus: BusSelection?): Int =
+    dirs.indexOfFirst { planned in it }.takeIf { it >= 0 }
+        ?: bus?.dir?.takeIf { it in dirs.indices }
+        ?: stop?.let(::directionAt)
+        ?: dirs.indexOfFirst { routes -> routes.any { stop in it.stops } }.coerceAtLeast(0)
+
 @Composable
 fun LineScreen(
     net: Network,
@@ -148,6 +172,7 @@ fun LineScreen(
     onBack: () -> Unit,
     openStop: (Int) -> Unit,
     planned: Leg? = null,
+    selectedBus: BusSelection? = null,
 ) {
     val line = net.line(lineId)
     if (line == null) {
@@ -155,14 +180,13 @@ fun LineScreen(
         return
     }
     val plannedRoute = planned?.let(line::plannedRoute)
-    val initialDir = line.dirs.indexOfFirst { plannedRoute in it }.takeIf { it >= 0 }
-        ?: fromStop?.let(line::directionAt)
-        ?: line.dirs.indexOfFirst { routes -> routes.any { fromStop in it.stops } }.coerceAtLeast(0)
+    val initialDir = line.initialDirection(fromStop, plannedRoute, selectedBus)
+    val initialRoute = plannedRoute ?: selectedBus?.routeOn(line)
     var selectedDir by rememberSaveable(lineId, fromStop, planned?.routeId) { mutableStateOf(initialDir) }
     // A network update can change the number of directions on this line.
     val dir = selectedDir.takeIf { it in line.dirs.indices } ?: 0
     var picked by rememberSaveable(lineId, fromStop, dir, planned?.routeId) {
-        mutableStateOf(plannedRoute?.id?.takeIf { dir == initialDir })
+        mutableStateOf(initialRoute?.id?.takeIf { dir == initialDir })
     }
     var now by remember(resumed) { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(resumed) {
@@ -188,13 +212,13 @@ fun LineScreen(
     }
 
     // Only the routes that run today, busiest first; the one serving his stop is picked for him.
-    val routes = remember(line, dir, times, plannedRoute, fromStop) {
+    val routes = remember(line, dir, times, initialRoute, fromStop) {
         val all = line.dirs[dir]
         val n = { r: Route -> times?.get(r.id)?.size ?: 0 }
         val serving = all.filter { n(it) > 0 }
-        // A timetable can omit a variant already in transit, including the planned one.
+        // A timetable can omit a variant already in transit, including the one just tapped.
         if (serving.isEmpty()) all else all.filter { r ->
-            n(r) > 0 || r === plannedRoute || (fromStop in r.stops && serving.none { fromStop in it.stops })
+            n(r) > 0 || r === initialRoute || (fromStop in r.stops && serving.none { fromStop in it.stops })
         }.sortedByDescending(n)
     }
     val route = routes.firstOrNull { it.id == picked }
@@ -208,11 +232,14 @@ fun LineScreen(
     val granted = Locator.granted(LocalContext.current)
     val mine = myStopOn(net, route, fix, fromStop)
     val target = mine?.stop
-    // The stop feed gives one prediction per line, with no direction or variant.
-    val reading = target?.takeIf { line.directionAt(it) == dir }?.let { live.stops[it] }
-    val tripMinutes = if (planned != null && plannedRoute === route) line.minutesForTrip(planned, live, now) else null
+    val selectedVisit = (target ?: fromStop)?.let { route.visitIndex(it, planned) }
+    val tripMinutes = if (planned != null && selectedVisit != null && target == planned.fromStop) {
+        line.minutesAtVisit(route, selectedVisit, dir, planned, live, now)
+    } else null
+    // With no trip, a repeated pole still has a useful stop-level prediction in the header.
+    val reading = target?.takeIf { tripMinutes != null || line.directionAt(it) == dir }?.let { live.stops[it] }
 
-    val fleet = live.buses.fresh()
+    val fleet = live.buses.freshBuses()
     val buses = fleet.orEmpty().filter { it.line.id == lineId }
     val onWay = buses.filter { it.dir == dir }
     // Where each bus is on the route shown (it may be running a variant that shares these streets).
@@ -224,7 +251,7 @@ fun LineScreen(
     }
     val stopM = route.path.stopM
     val after = spots.groupBy { (_, m) -> stopM.indexOfLast { it <= m + 15 }.coerceAtLeast(0) }
-    val targetM = target?.let { stopM.getOrNull(route.stops.indexOf(it)) }
+    val targetM = selectedVisit?.takeIf { target != null }?.let { stopM.getOrNull(it) }
     val focus = targetM?.let { t -> spots.filter { it.second <= t + 15 }.maxByOrNull { it.second }?.first?.id }
 
     // With a short window, large text or a service alert the map and timetable can
@@ -234,9 +261,9 @@ fun LineScreen(
         window.height.toDp() < 730.dp || fontScale > 1.15f || notice != null
     }
     val listState = rememberLazyListState()
-    LaunchedEffect(route, target, scrollHeader) {
-        val i = route.stops.indexOf(target ?: fromStop)
-        listState.scrollToItem(if (scrollHeader) 0 else (i - 2).coerceAtLeast(0))
+    // Changing direction positions the list. A moving GPS fix must not undo the rider's scroll.
+    LaunchedEffect(route.id, scrollHeader) {
+        listState.scrollToItem(if (scrollHeader) 0 else ((selectedVisit ?: 0) - 2).coerceAtLeast(0))
     }
 
     Scaffold(
@@ -287,7 +314,7 @@ fun LineScreen(
             when {
                 fromStop != null && fromStop !in route.stops -> EtaNote("Este recorrido no pasa por la parada $fromStop")
                 fromStop != null && !route.canBoardAt(fromStop) -> EtaNote("Fin de recorrido en la parada $fromStop")
-                target != null && line.directionAt(target) != dir -> EtaNote("No se indica el sentido en esta parada")
+                planned == null && target != null && line.directionAt(target) != dir -> EtaNote("No se indica el sentido en esta parada")
                 planned != null && plannedRoute !== route -> EtaNote("Este recorrido no coincide con el viaje")
                 planned != null && !line.allBranchesReach(planned) ->
                     EtaNote("Salida prevista: ${planned.leaves}. Confirma el destino del bus.")
@@ -358,13 +385,11 @@ fun LineScreen(
             ) {
                 if (scrollHeader) item { Column { header() } }
                 itemsIndexed(route.stops) { i, sid ->
-                    val st = if (i < route.stops.lastIndex && line.directionAt(sid) == dir) live.stops[sid] else null
                     StopOnLine(
                         net = net, line = line, stopId = sid,
                         first = i == 0, last = i == route.stops.lastIndex,
-                        highlight = sid == (target ?: fromStop),
-                        minutes = if (planned != null && sid == fromStop) tripMinutes.takeIf { st != null }
-                            else st?.fresh()?.firstOrNull { it.line == lineId }?.minutes,
+                        highlight = i == selectedVisit,
+                        minutes = line.minutesAtVisit(route, i, dir, planned, live, now),
                         buses = after[i].orEmpty().map { (_, m) -> ((stopM.getOrNull(i + 1) ?: m) - m).toInt() to (m <= stopM[i] + 15) },
                         onClick = { openStop(sid) },
                     )
@@ -387,7 +412,7 @@ private fun EtaNote(text: String) {
 /** "Llega a ti en 4 min 11:42", then the stop and the walk there. */
 @Composable
 private fun ComingToYou(net: Network, mine: MyStop, reading: Live<List<Arrival>>?, lineId: Int) {
-    val arrivals = reading?.fresh()
+    val arrivals = reading?.freshArrivals()
     val eta = arrivals?.firstOrNull { it.line == lineId }?.minutes
     val name = net.stop(mine.stop)?.name ?: "Sin nombre"
     val gps = mine.meters != null
@@ -567,11 +592,11 @@ fun CityMapScreen(
     resumed: Boolean,
     onBack: () -> Unit,
     openStop: (Int) -> Unit,
-    openLine: (Int) -> Unit,
+    openBus: (Bus) -> Unit,
 ) {
     LaunchedEffect(net, resumed) { if (resumed) live.followBuses(net) }
     val fix = rememberFix(resumed)
-    val fleet = live.buses.fresh()
+    val fleet = live.buses.freshBuses()
     val n = fleet?.size
     Scaffold(
         topBar = {
@@ -594,7 +619,7 @@ fun CityMapScreen(
             net = net, buses = fleet.orEmpty(), resumed = resumed, openStop = openStop,
             modifier = Modifier.fillMaxSize().padding(top = pad.calculateTopPadding()),
             me = fix?.let { GeoPoint(it.latitude, it.longitude) },
-            openBus = { openLine(it.line.id) },
+            openBus = openBus,
         )
     }
 }
