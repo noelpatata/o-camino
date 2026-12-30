@@ -3,12 +3,14 @@ package com.noel.ocamino
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.osmdroid.util.GeoPoint
 import java.io.File
+import java.time.Instant
 
 class NetworkValidationTest {
     private val ring = """
@@ -84,5 +86,19 @@ class NetworkValidationTest {
         assertEquals(limit, snap.m, 0.001)
         assertEquals(path.total * 0.5, snap.off, 0.001)
         assertNull(path.snap(b, from = path.total + 1))
+    }
+
+    @Test fun theDatedNetworkRefreshesAfterMidnightAndAfterAnEarlyDownload() {
+        val midnight = Instant.parse("2026-12-29T23:00:00Z").toEpochMilli()
+        val today = Network.parse(JSONObject(ring).put("fecha", "2026-12-30").toString())
+        val yesterday = Network.parse(JSONObject(ring).put("fecha", "2026-12-29").toString())
+        // New stops on line 5 and night routes C2/C4 were published at 04:30 Madrid time.
+        assertTrue(yesterday.cacheCurrent(midnight - 7_200_000L, midnight - 1))
+        assertFalse(yesterday.cacheCurrent(midnight - 1, midnight))
+        assertTrue(yesterday.cacheCurrent(midnight, midnight + 3_599_999L))
+        assertFalse(yesterday.cacheCurrent(midnight, midnight + 3_600_000L))
+        assertFalse(Network.parse(ring).cacheCurrent(midnight, midnight + 3_600_000L))
+        assertTrue(today.cacheCurrent(midnight, midnight + 82_800_000L))
+        assertFalse(today.cacheCurrent(midnight + 1, midnight))
     }
 }

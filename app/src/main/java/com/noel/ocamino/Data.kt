@@ -83,7 +83,15 @@ private fun parseColor(hex: String): Int =
     (hex.trim().removePrefix("#").toLongOrNull(16)?.let { (0xFF000000 or it).toInt() }) ?: 0xFF607D8B.toInt()
 
 /** The whole static network: lines, routes and stops. */
-class Network(val lines: List<Line>, val stops: Map<Int, Stop>) {
+class Network(val lines: List<Line>, val stops: Map<Int, Stop>, private val sourceDay: String? = null) {
+    // STELA publishes the next dated snapshot after midnight. If yesterday's file was
+    // downloaded early this morning, retry in an hour instead of keeping it for 24 h.
+    internal fun cacheCurrent(modified: Long, now: Long): Boolean {
+        val today = serviceTime(now).toLocalDate()
+        if (modified > now || serviceTime(modified).toLocalDate() != today) return false
+        return sourceDay == today.toString() || now - modified < 3_600_000L
+    }
+
     private val lineById = lines.associateBy { it.id }
     val sortedLines: List<Line> = lines.sortedWith(
         compareBy<Line>({ it.code.takeWhile(Char::isDigit).toIntOrNull() ?: 999 }, { it.code })
@@ -133,7 +141,6 @@ class Network(val lines: List<Line>, val stops: Map<Int, Stop>) {
 
     companion object {
         private const val CACHE = "red.json"
-        private const val DAY = 24 * 3600 * 1000L
 
         // Use the same Santiago area as the vehicle feed. Reject missing fixes and reversed axes.
         private fun inArea(lat: Double, lon: Double) = lat in 42.5..43.3 && lon in -9.0..-8.0
@@ -183,7 +190,7 @@ class Network(val lines: List<Line>, val stops: Map<Int, Stop>) {
             val lineIds = lines.map { it.id }.toSet()
             require(lines.isNotEmpty() && lineIds.size == lines.size) { "Missing or duplicate lines" }
             require(stops.values.all { s -> s.lines.all(lineIds::contains) }) { "Unknown line at stop" }
-            return Network(lines, stops)
+            return Network(lines, stops, root.optString("fecha").takeIf { it.isNotBlank() })
         }
 
         private fun shared(a: Route, b: Route): Double {
@@ -240,7 +247,8 @@ class Network(val lines: List<Line>, val stops: Map<Int, Stop>) {
                         .put(JSONArray((0 until ls.length()).map { ls.getString(it).toInt() })),
                 )
             }
-            return JSONObject().put("v", 1).put("lines", lines).put("stops", stops).toString()
+            return JSONObject().put("v", 1).put("fecha", d.optString("fecha"))
+                .put("lines", lines).put("stops", stops).toString()
         }
 
         private fun complete(net: Network) = net.stops.size >= 300 && net.lines.size >= 10
@@ -260,10 +268,10 @@ class Network(val lines: List<Line>, val stops: Map<Int, Stop>) {
             return parse(ctx.assets.open(CACHE).bufferedReader().use { it.readText() })
         }
 
-        /** Re-downloads the network once a day (blocking). The new one, or null if not due or not sane. */
-        fun refreshIfStale(ctx: Context): Network? {
+        /** Keep today's complete snapshot or try the network, leaving the fallback intact. */
+        fun refreshIfStale(ctx: Context, current: Network): Network? {
             val f = File(ctx.filesDir, CACHE)
-            if (f.isFile && System.currentTimeMillis() - f.lastModified() in 0L until DAY) return null
+            if (f.isFile && current.cacheCurrent(f.lastModified(), System.currentTimeMillis())) return null
             val text = compact(Api.networkJson())
             val net = parse(text)
             if (!complete(net)) return null

@@ -62,17 +62,24 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     // Cache and asset reads, decoding and validation must not block the first frame.
                     net = withContext(Dispatchers.IO) { Network.load(ctx) }
-                    delay(4000) // let the first live times go first
-                    try {
-                        withContext(Dispatchers.IO) { Network.refreshIfStale(ctx) }?.let { net = it }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w("OCamino", "network refresh: $e")
-                    }
                 }
                 val network = net
                 if (network != null) {
+                    LaunchedEffect(resumed.value, live.planDay) {
+                        if (!resumed.value) return@LaunchedEffect
+                        delay(4000) // let the first live times go first
+                        while (true) {
+                            val current = net ?: return@LaunchedEffect
+                            try {
+                                withContext(Dispatchers.IO) { Network.refreshIfStale(ctx, current) }?.let { net = it }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w("OCamino", "network refresh: $e")
+                            }
+                            delay(3_600_000L)
+                        }
+                    }
                     App(network, favs, routes, live, resumed.value)
                 } else {
                     Surface {
