@@ -47,9 +47,14 @@ class RoutePath(val points: List<GeoPoint>, stops: List<GeoPoint>) {
                 val d = abs((Math.toDegrees(atan2(dx, dy)) - heading + 900) % 360 - 180)
                 if (d > 60) continue
             }
-            val t = (((x - ax) * dx + (y - ay) * dy) / n).coerceIn(0.0, 1.0)
+            // If the previous stop lies inside this segment, project onto its remaining part.
+            // Clamping only m would measure the distance to a point behind the previous stop.
+            val length = cum[i] - cum[i - 1]
+            if (length <= 0.0) continue
+            val start = ((from - cum[i - 1]) / length).coerceIn(0.0, 1.0)
+            val t = (((x - ax) * dx + (y - ay) * dy) / n).coerceIn(start, 1.0)
             val off = hypot(x - ax - t * dx, y - ay - t * dy)
-            val m = maxOf(from, cum[i - 1] + t * (cum[i] - cum[i - 1]))
+            val m = maxOf(from, cum[i - 1] + t * length)
             val c = off + drift * (m - from)
             if (c < cost) {
                 cost = c
