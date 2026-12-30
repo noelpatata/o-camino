@@ -174,6 +174,7 @@ fun LineScreen(
     }
     val local = remember(now / 60_000) { serviceTime(now) }
     val day = local.toLocalDate()
+    val notice = remember(lineId, day) { holidayNotice(lineId, day) }
     var times by remember(lineId, day) { mutableStateOf<Timetable?>(null) }
     var unavailable by remember(lineId, day) { mutableStateOf(false) }
     LaunchedEffect(net, resumed) { if (resumed) live.followBuses(net) }
@@ -226,11 +227,11 @@ fun LineScreen(
     val targetM = target?.let { stopM.getOrNull(route.stops.indexOf(it)) }
     val focus = targetM?.let { t -> spots.filter { it.second <= t + 15 }.maxByOrNull { it.second }?.first?.id }
 
-    // With a short window or large text the map and timetable can
+    // With a short window, large text or a service alert the map and timetable can
     // otherwise consume the entire viewport, leaving the stops impossible to reach.
     val window = LocalWindowInfo.current.containerSize
     val scrollHeader = with(LocalDensity.current) {
-        window.height.toDp() < 730.dp || fontScale > 1.15f
+        window.height.toDp() < 730.dp || fontScale > 1.15f || notice != null
     }
     val listState = rememberLazyListState()
     LaunchedEffect(route, target, scrollHeader) {
@@ -319,14 +320,16 @@ fun LineScreen(
                 } else if (line.dirs[dir].size > 1) {
                     Dim("Tiempos de la línea. Comprueba el destino del bus.")
                 }
-                if (unavailable) {
+                if (notice != null) ServiceNotice(notice)
+                if (unavailable && notice == null) {
                     Dim("Horario no disponible. Reintentando…")
                 }
-                times?.let { t ->
+                times?.takeUnless { notice != null && it.isEmpty() }?.let { t ->
                     val clock = local.hour * 60 + local.minute
                     val next = t[route.id].orEmpty().filter { it >= clock }
                     Text(
-                        if (route.id !in t) "Sin horario para este recorrido."
+                        if (next.isEmpty() && notice != null) "No hay más salidas en el horario consultado. Comprueba el aviso de STELA."
+                        else if (route.id !in t) "Sin horario para este recorrido."
                         else if (next.isEmpty()) "No quedan salidas desde el origen en este recorrido."
                         else (if (line.circular) "Próximas salidas: " else "Salidas de ${route.from}: ") + next.take(4).joinToString(" · ", transform = ::hhmm),
                         style = MaterialTheme.typography.labelMedium,

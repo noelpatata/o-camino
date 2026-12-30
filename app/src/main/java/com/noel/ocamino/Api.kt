@@ -177,7 +177,7 @@ object Api {
             val s = o.getJSONArray("servicios")
             o.getInt("idTrayecto") to (0 until s.length()).map { s.getJSONObject(it).getInt("minutos") }.distinct().sorted()
         }
-        return times
+        return holidayTimetable(line, day, times)
     }
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")

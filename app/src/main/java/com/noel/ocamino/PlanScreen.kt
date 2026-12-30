@@ -173,6 +173,7 @@ fun PlanScreen(
                 }
                 return@LazyColumn
             }
+            plannerNotice(day)?.let { text -> item { ServiceNotice(text) } }
             val list = pages.trips
             if (pages.needsOrigin) item {
                 Dim("STELA no encuentra paradas cerca del origen.", Modifier.padding(8.dp))
