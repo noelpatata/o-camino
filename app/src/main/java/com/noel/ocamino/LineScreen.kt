@@ -108,11 +108,6 @@ private class MyStop(val stop: Int, val meters: Int?)
 /** Further than this from every stop of the line, he is not "at" it. */
 private const val NEAR_M = 1500
 
-internal fun recentFix(fixNanos: Long, nowNanos: Long) =
-    fixNanos > 0 && nowNanos - fixNanos in 0L until 15 * 60 * 1_000_000_000L
-
-private fun recent(l: Location) = recentFix(l.elapsedRealtimeNanos, SystemClock.elapsedRealtimeNanos())
-
 /** The stop he opened the line from (a planned trip boards there), else the nearest one. */
 private fun myStopOn(net: Network, route: Route, fix: Location?, fromStop: Int?): MyStop? {
     fun at(s: Stop) = MyStop(s.id, fix?.let { distanceM(it.latitude, it.longitude, s.lat, s.lon) })
@@ -133,13 +128,10 @@ fun rememberFix(resumed: Boolean): Location? {
     LaunchedEffect(ctx, resumed, granted) {
         if (!resumed || !granted) return@LaunchedEffect
         while (Locator.granted(ctx)) {
-            fix = fix?.takeIf(::recent)
             val request = CancellationSignal()
             try {
                 Locator.locate(ctx, request) {
-                    if (!request.isCanceled && Locator.granted(ctx) && recent(it) &&
-                        it.elapsedRealtimeNanos >= (fix?.elapsedRealtimeNanos ?: 0L)
-                    ) fix = it
+                    if (it.elapsedRealtimeNanos >= (fix?.elapsedRealtimeNanos ?: 0L)) fix = it
                 }
                 delay(30_000)
             } finally {
@@ -148,7 +140,14 @@ fun rememberFix(resumed: Boolean): Location? {
         }
         fix = null
     }
-    return fix?.takeIf(::recent)
+    // Expire the cached fix even if all providers stay silent and the screen is idle.
+    LaunchedEffect(fix) {
+        val stamp = fix?.elapsedRealtimeNanos ?: return@LaunchedEffect
+        val remaining = FIX_LIFETIME_NS - (SystemClock.elapsedRealtimeNanos() - stamp)
+        delay((remaining + 999_999L) / 1_000_000L)
+        if (fix?.elapsedRealtimeNanos == stamp) fix = null
+    }
+    return fix?.takeIf { recentFix(it.elapsedRealtimeNanos, SystemClock.elapsedRealtimeNanos()) }
 }
 
 /** Remember the tapped bus's direction without retaining a location from an old fleet update. */
@@ -232,7 +231,8 @@ fun LineScreen(
 
     val fix = rememberFix(resumed)
     val granted = Locator.granted(LocalContext.current)
-    val mine = myStopOn(net, route, fix, fromStop)
+    val approximate = fix != null && !Locator.precise(LocalContext.current)
+    val mine = myStopOn(net, route, fix.takeUnless { approximate }, fromStop)
     val target = mine?.stop
     val selectedVisit = (target ?: fromStop)?.let { route.visitIndex(it, planned) }
     val tripMinutes = if (!pastTrip && planned != null && selectedVisit != null && target == planned.fromStop) {
@@ -334,6 +334,7 @@ fun LineScreen(
                 planned != null && tripMinutes == null ->
                     EtaNote("Salida prevista: ${planned.leaves} en ${planned.fromName}. Sin previsión en vivo para este viaje.")
                 mine != null -> ComingToYou(net, mine, reading, lineId)
+                approximate -> EtaNote("Ubicación aproximada. Elige una parada.")
                 granted && fix == null -> EtaNote("Sin ubicación. Elige una parada de la lista.")
                 granted -> EtaNote("Ninguna parada de esta línea cerca de ti")
             }

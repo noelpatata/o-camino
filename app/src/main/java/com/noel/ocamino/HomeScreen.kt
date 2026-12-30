@@ -103,7 +103,12 @@ fun HomeScreen(
     // Without a position in Santiago the screen still shows live times: the busiest stops in the centre.
     val main = remember(net) { net.known() }
     val noPlace = fix == null || farAway
-    val nearShown: List<Pair<Stop, Int?>> = (if (noPlace) main.map { it to null } else near).filter { it.first.id !in favs.ids }
+    val approximate = !noPlace && !Locator.precise(ctx)
+    val nearShown = when {
+        noPlace -> main.map { it to null }
+        approximate -> near.map { it.first to null }
+        else -> near
+    }.filter { it.first.id !in favs.ids }
     // His position in ~100 m steps, so GPS jitter doesn't ask for everything again.
     val lat = fix?.takeIf { !farAway }?.let { Math.round(it.latitude * 1000) / 1000.0 }
     val lon = fix?.takeIf { !farAway }?.let { Math.round(it.longitude * 1000) / 1000.0 }
@@ -224,7 +229,7 @@ fun HomeScreen(
                 item { SectionTitle("Favoritas") }
                 items(favs.ids.toList(), key = { "f$it" }) { id ->
                     net.stop(id)?.let { stop ->
-                        val distance = fix?.let { distanceM(it.latitude, it.longitude, stop.lat, stop.lon) }
+                        val distance = fix?.takeIf { Locator.precise(ctx) }?.let { distanceM(it.latitude, it.longitude, stop.lat, stop.lon) }
                         StopCard(net, stop, live, distance) { openStop(id) }
                     }
                 }
@@ -240,6 +245,7 @@ fun HomeScreen(
                     }
                 }
             } else if (fix == null) item { Dim("Sin ubicación. Puedes elegir una parada.", Modifier.padding(start = 4.dp)) }
+            else if (approximate) item { Dim("Ubicación aproximada. Comprueba la parada.", Modifier.padding(start = 4.dp)) }
             items(nearShown, key = { "n${it.first.id}" }) { (stop, d) -> StopCard(net, stop, live, d) { openStop(stop.id) } }
 
             if (favs.ids.isEmpty()) item {

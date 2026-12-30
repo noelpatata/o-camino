@@ -72,6 +72,7 @@ fun PlanScreen(
     var choosing by remember(start, to) { mutableStateOf(false) }
     val fix = rememberFix(resumed && granted && (start == null || choosing))
     val here = fix?.takeIf { granted && distanceM(it.latitude, it.longitude, 42.8782, -8.5448) < 20_000 }
+    val approximate = here != null && !Locator.precise(LocalContext.current)
     // ~100 m steps, so GPS jitter doesn't ask again.
     val from = start?.let { it.lat to it.lon } ?: here?.let { Math.round(it.latitude * 1000) / 1000.0 to Math.round(it.longitude * 1000) / 1000.0 }
     // Keep the picker open if a GPS fix arrives while the passenger is typing.
@@ -131,7 +132,7 @@ fun PlanScreen(
                         Text("A ${to.name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                "Desde " + (start?.name ?: "donde estás"),
+                                "Desde " + (start?.name ?: if (approximate) "tu ubicación aproximada" else "donde estás"),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -169,7 +170,8 @@ fun PlanScreen(
         ) {
             if (choosing) {
                 item {
-                    PlacePicker(live, "¿Desde dónde sales?", "Desde donde estoy".takeIf { here != null }) { onOriginChange(it); choosing = false }
+                    val current = if (approximate) "Desde mi ubicación aproximada" else "Desde donde estoy"
+                    PlacePicker(live, "¿Desde dónde sales?", current.takeIf { here != null }) { onOriginChange(it); choosing = false }
                 }
                 return@LazyColumn
             }

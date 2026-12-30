@@ -5,9 +5,12 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.CancellationSignal
+import android.os.Handler
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -290,24 +293,93 @@ class LiveStore {
 }
 
 object Locator {
-    fun granted(ctx: Context) =
-        ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
-            ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    fun precise(ctx: Context) =
+        ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
-    /** Calls back with the newest cached fix right away, then once more with a fresh one. */
+    fun granted(ctx: Context) =
+        ctx.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED || precise(ctx)
+
+    /** Emit the newest usable cached fix, then at most one fresh fix. Called on the main thread. */
     @SuppressLint("MissingPermission")
     fun locate(ctx: Context, request: CancellationSignal, onFix: (Location) -> Unit) {
-        if (!granted(ctx)) return
+        if (request.isCanceled || !granted(ctx)) return
         val lm = ctx.getSystemService(LocationManager::class.java) ?: return
         val providers = runCatching { lm.getProviders(true) }.getOrDefault(emptyList())
-        providers.mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
-            .maxByOrNull { it.elapsedRealtimeNanos }?.let(onFix)
-        val p = when {
-            Build.VERSION.SDK_INT >= 31 && LocationManager.FUSED_PROVIDER in providers -> LocationManager.FUSED_PROVIDER
-            LocationManager.NETWORK_PROVIDER in providers -> LocationManager.NETWORK_PROVIDER
-            LocationManager.GPS_PROVIDER in providers -> LocationManager.GPS_PROVIDER
-            else -> return
+        val fused = if (Build.VERSION.SDK_INT >= 31) LocationManager.FUSED_PROVIDER else null
+        val sources = locationSources(providers, fused, precise(ctx))
+        val primary = sources.firstOrNull() ?: return
+        val cached = sources.mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull()?.usableFix() }
+            .maxByOrNull { it.elapsedRealtimeNanos }
+        cached?.let(onFix)
+        if (request.isCanceled) return
+
+        val handler = Handler(ctx.mainLooper)
+        val first = CancellationSignal()
+        val second = CancellationSignal()
+        fun stop() {
+            handler.removeCallbacksAndMessages(null)
+            first.cancel()
+            second.cancel()
         }
-        runCatching { lm.getCurrentLocation(p, request, ctx.mainExecutor) { it?.let(onFix) } }
+        fun receive(raw: Location?) {
+            if (request.isCanceled || first.isCanceled || !granted(ctx)) return
+            if (raw?.provider == LocationManager.GPS_PROVIDER && !precise(ctx)) return
+            val fix = raw?.usableFix() ?: return
+            if (fix.elapsedRealtimeNanos < (cached?.elapsedRealtimeNanos ?: 0L)) return
+            stop()
+            onFix(fix)
+        }
+        fun ask(provider: String, signal: CancellationSignal) {
+            if (request.isCanceled || !granted(ctx)) return
+            if (provider == LocationManager.GPS_PROVIDER && !precise(ctx)) return
+            runCatching {
+                if (Build.VERSION.SDK_INT == 30) {
+                    // getCurrentLocation can repeatedly return the same future-dated cache on API 30.
+                    val listener = LocationListener { receive(it) }
+                    lm.requestLocationUpdates(provider, 0L, 0f, ctx.mainExecutor, listener)
+                    signal.setOnCancelListener { runCatching { lm.removeUpdates(listener) } }
+                } else {
+                    lm.getCurrentLocation(provider, signal, ctx.mainExecutor, ::receive)
+                }
+            }
+        }
+        // An enabled network provider may stay silent. Keep it available indoors while GPS tries.
+        request.setOnCancelListener(::stop)
+        if (sources.size > 1) handler.postDelayed({ ask(sources[1], second) }, 3_000L)
+        ask(primary, first)
     }
+}
+
+internal fun locationSources(enabled: List<String>, fused: String?, fine: Boolean): List<String> = buildList {
+    when {
+        fused != null && fused in enabled -> add(fused)
+        LocationManager.NETWORK_PROVIDER in enabled -> add(LocationManager.NETWORK_PROVIDER)
+    }
+    if (fine && LocationManager.GPS_PROVIDER in enabled) add(LocationManager.GPS_PROVIDER)
+}
+
+internal const val FIX_LIFETIME_NS = 15 * 60 * 1_000_000_000L
+
+internal fun recentFix(fixNanos: Long, nowNanos: Long) =
+    fixNanos > 0 && nowNanos - fixNanos in 0L until FIX_LIFETIME_NS
+
+// Some Android 11 GPS fixes contain Unix time in both clocks. Only convert matching
+// timestamps and preserve the original age, including the 15-minute expiry.
+internal fun fixTimeNanos(elapsed: Long, utcMs: Long, uptime: Long, nowMs: Long, api30Gps: Boolean): Long? {
+    if (recentFix(elapsed, uptime)) return elapsed
+    if (!api30Gps || elapsed <= uptime || utcMs <= 0 || utcMs > nowMs) return null
+    val stampMs = elapsed / 1_000_000L
+    if (utcMs !in (stampMs - 1_000L)..(stampMs + 1_000L)) return null
+    val ageMs = nowMs - utcMs
+    if (ageMs > uptime / 1_000_000L) return null
+    return (uptime - ageMs * 1_000_000L).takeIf { recentFix(it, uptime) }
+}
+
+private fun Location.usableFix(): Location? {
+    if (latitude !in -90.0..90.0 || longitude !in -180.0..180.0) return null
+    val t = fixTimeNanos(
+        elapsedRealtimeNanos, time, SystemClock.elapsedRealtimeNanos(), System.currentTimeMillis(),
+        api30Gps = Build.VERSION.SDK_INT == 30 && provider == LocationManager.GPS_PROVIDER,
+    ) ?: return null
+    return if (t == elapsedRealtimeNanos) this else Location(this).apply { elapsedRealtimeNanos = t }
 }
