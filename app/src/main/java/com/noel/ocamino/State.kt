@@ -76,7 +76,12 @@ class SavedRoutes(ctx: Context) {
     }
 }
 
-data class Live<T>(val data: T? = null, val at: Long = 0L, val failed: Boolean = false)
+data class Live<T>(val data: T? = null, val at: Long = 0L, val failed: Boolean = false) {
+    // A stale reading must not count down to "arriving now" after a failed
+    // poll or a long time in the background.
+    fun fresh(now: Long = System.currentTimeMillis(), maxAgeMs: Long = 60_000L): T? =
+        if (!failed && now - at in 0L until maxAgeMs) data else null
+}
 
 /**
  * A bus placed on its line: [m] metres along [route] of direction [dir], or [route] null when it is
@@ -115,12 +120,15 @@ class LiveStore {
 
     suspend fun followStops(ids: List<Int>, everyMs: Long) {
         if (ids.isEmpty()) return
+        val requested = ids.distinct()
         poll(everyMs) {
-            val r = fetch("stops") { Api.arrivals(ids.distinct()) }
+            val readings = fetch("stops") { Api.arrivals(requested) }.getOrNull()
             val now = System.currentTimeMillis()
-            r.onSuccess { m -> m.forEach { (id, list) -> stops[id] = Live(list, now) } }
-                .onFailure { ids.forEach { stops[it] = (stops[it] ?: Live()).copy(failed = true) } }
-            r.isSuccess
+            for (id in requested) {
+                val list = readings?.get(id)
+                stops[id] = if (list != null) Live(list, now) else (stops[id] ?: Live()).copy(failed = true)
+            }
+            !readings.isNullOrEmpty()
         }
     }
 

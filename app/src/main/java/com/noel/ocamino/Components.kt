@@ -62,10 +62,12 @@ private data class Quad(val a: Int, val b: Int, val c: Int, val d: Int)
 
 fun distText(m: Int) = if (m < 1000) "$m m" else String.format(java.util.Locale.ROOT, "%.1f km", m / 1000.0).replace('.', ',')
 
-private val clockFmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.ROOT)
+private val clockFmt = java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.ROOT)
+    .withZone(Api.MADRID)
 
 /** Wall-clock time a bus is due, from when the feed was read. */
-fun clockAt(fetchedAt: Long, minutes: Int): String = clockFmt.format(java.util.Date(fetchedAt + minutes * 60_000L))
+fun clockAt(fetchedAt: Long, minutes: Int): String =
+    clockFmt.format(java.time.Instant.ofEpochMilli(fetchedAt + minutes * 60_000L))
 
 /** One line at a stop, as one easy row:  [6]  5 min  19:19      → Os Tilos */
 @Composable
