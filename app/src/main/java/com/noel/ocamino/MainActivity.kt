@@ -34,7 +34,7 @@ sealed interface Screen {
     data class PlanPage(val from: Place?, val to: Place) : Screen
     data object NewRoute : Screen
     data class StopPage(val id: Int) : Screen
-    data class LinePage(val id: Int, val stop: Int?) : Screen
+    data class LinePage(val id: Int, val stop: Int?, val leg: Leg? = null) : Screen
 }
 
 class MainActivity : ComponentActivity() {
@@ -99,13 +99,15 @@ fun App(net: Network, favs: Favourites, routes: SavedRoutes, live: LiveStore, re
         )
         Screen.AllLines -> LinesScreen(net, onBack = { back() }, openLine = { openLine(it, null) })
         Screen.CityMap -> CityMapScreen(net, live, resumed, onBack = { back() }, openStop = openStop, openLine = { openLine(it, null) })
-        is Screen.PlanPage -> PlanScreen(net, s.from, s.to, routes, live, resumed, onBack = { back() }, openLine = openLine)
+        is Screen.PlanPage -> PlanScreen(net, s.from, s.to, routes, live, resumed, onBack = { back() }) { leg ->
+            leg.line?.let { stack.add(Screen.LinePage(it, leg.fromStop, leg)) }
+        }
         Screen.NewRoute -> NewRouteScreen(live, onBack = { back() }) { r ->
             if (routes.find(r) == null) routes.toggle(r)
             back()
         }
         is Screen.StopPage -> StopScreen(net, s.id, favs, live, resumed, onBack = { back() }, openLine = openLine)
-        is Screen.LinePage -> LineScreen(net, s.id, s.stop, live, resumed, onBack = { back() }, openStop = openStop)
+        is Screen.LinePage -> LineScreen(net, s.id, s.stop, live, resumed, onBack = { back() }, openStop = openStop, planned = s.leg)
     }
 }
 

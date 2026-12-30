@@ -38,9 +38,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,8 +48,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
+import java.time.LocalDate
 import java.time.LocalTime
 import kotlin.math.abs
 
@@ -63,40 +65,67 @@ fun PlanScreen(
     live: LiveStore,
     resumed: Boolean,
     onBack: () -> Unit,
-    openLine: (Int, Int?) -> Unit,
+    openLine: (Leg) -> Unit,
 ) {
     val granted = Locator.granted(LocalContext.current)
-    val fix = rememberFix(resumed)
-    var typed by remember { mutableStateOf(start) }
-    var choosing by remember { mutableStateOf(false) }
-    val here = fix?.takeIf { distanceM(it.latitude, it.longitude, 42.8782, -8.5448) < 20_000 }
+    var typed by remember(start, to) { mutableStateOf(start) }
+    var choosing by remember(start, to) { mutableStateOf(false) }
+    val fix = rememberFix(resumed && granted && (typed == null || choosing))
+    val here = fix?.takeIf { granted && distanceM(it.latitude, it.longitude, 42.8782, -8.5448) < 20_000 }
     // ~100 m steps, so GPS jitter doesn't ask again.
     val from = typed?.let { it.lat to it.lon } ?: here?.let { Math.round(it.latitude * 1000) / 1000.0 to Math.round(it.longitude * 1000) / 1000.0 }
-    val askOrigin = choosing || (typed == null && (!granted || (fix != null && here == null)))
+    // Keep the picker open if a GPS fix arrives while the passenger is typing.
+    LaunchedEffect(resumed, from, granted, fix != null, choosing) {
+        if (!resumed || from != null || choosing) return@LaunchedEffect
+        if (granted && fix == null) delay(8_000)
+        choosing = true
+    }
+    val canCancel = choosing && from != null
+    BackHandler(canCancel) { choosing = false }
 
-    var trips by remember(from) { mutableStateOf<List<Trip>?>(null) }
-    var later by remember(from) { mutableStateOf<String?>(null) }
-    var extended by remember(from) { mutableStateOf(false) }
-    var failed by remember(from) { mutableStateOf(false) }
+    // Paging pauses the automatic search. Still roll over at midnight, or immediately on resume.
+    var clock by remember(resumed) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(resumed) {
+        while (resumed) {
+            delay(60_000L - clock % 60_000L)
+            clock = System.currentTimeMillis()
+        }
+    }
+    val day = serviceTime(clock).toLocalDate()
+    var pages by remember(from, to, day, resumed) { mutableStateOf(PlanPages()) }
     var retry by remember { mutableIntStateOf(0) }
-    val scope = rememberCoroutineScope()
-    LaunchedEffect(from, resumed, extended, retry) {
-        if (from == null || !resumed || extended) return@LaunchedEffect
+    val active = resumed && !choosing && !pages.needsOrigin
+    LaunchedEffect(from, to, day, active, pages.extended, pages.loadingMore, retry) {
+        if (from == null || !active) return@LaunchedEffect
+        val cursor = if (pages.loadingMore) pages.later else null
+        if (pages.extended && cursor == null) return@LaunchedEffect
         while (true) {
-            live.plan(from.first, from.second, to, null)
-                .onSuccess { trips = it.trips; later = it.later; failed = false }
-                .onFailure { failed = true }
+            val now = serviceTime(System.currentTimeMillis())
+            if (now.toLocalDate() != day) return@LaunchedEffect
+            val result = live.plan(from.first, from.second, to, cursor, day)
+            currentCoroutineContext().ensureActive()
+            if (LocalDate.now(Api.MADRID) != day) return@LaunchedEffect
+            if (cursor != null) {
+                pages = pages.receivedMore(cursor, result)
+                return@LaunchedEffect
+            }
+            pages = pages.refreshed(now.toLocalTime(), result)
+            if (pages.needsOrigin) return@LaunchedEffect
             delay(60_000)
         }
     }
     // Live minutes at the stops where he gets on.
-    val boards = trips.orEmpty().flatMap { t -> t.legs.filter { it.line != null }.mapNotNull { it.fromStop } }.distinct()
-    LaunchedEffect(boards, resumed) { if (resumed) live.followStops(boards, 10_000) }
+    val boards = pages.trips.orEmpty().flatMap { t -> t.legs.filter { it.line != null }.mapNotNull { it.fromStop } }.distinct()
+    LaunchedEffect(boards, active, pages.failed) { if (active && !pages.failed) live.followStops(boards, 10_000) }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Atrás") } },
+                navigationIcon = {
+                    IconButton(onClick = { if (canCancel) choosing = false else onBack() }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "Atrás")
+                    }
+                },
                 title = {
                     Column {
                         Text("A ${to.name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -109,8 +138,8 @@ fun PlanScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            if (!askOrigin) Text(
-                                "Cambiar",
+                            if (!choosing) Text(
+                                if (from == null) "Elegir origen" else "Cambiar",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.clickable { choosing = true }.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -138,39 +167,51 @@ fun PlanScreen(
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = pad.calculateTopPadding() + 4.dp, bottom = pad.calculateBottomPadding() + 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (askOrigin) {
+            if (choosing) {
                 item {
                     PlacePicker(live, "¿Desde dónde sales?", "Desde donde estoy".takeIf { here != null }) { typed = it; choosing = false }
                 }
                 return@LazyColumn
             }
-            val list = trips
+            val list = pages.trips
+            if (pages.needsOrigin) item {
+                Dim("STELA no encuentra paradas cerca del origen.", Modifier.padding(8.dp))
+                FilledTonalButton(onClick = { choosing = true }) { Text("Elegir otro origen") }
+            } else if (pages.failed && !pages.extended) item {
+                Dim(if (list == null) "No se ha podido buscar la ruta." else "No se ha podido actualizar la ruta.", Modifier.padding(8.dp))
+                FilledTonalButton(onClick = { pages = PlanPages(); retry++ }) { Text("Reintentar") }
+            }
+            if (pages.failed && !list.isNullOrEmpty()) item { Dim("Resultados de la última búsqueda", Modifier.padding(8.dp)) }
             when {
-                list == null && failed -> item {
-                    Dim("No se ha podido buscar la ruta.", Modifier.padding(8.dp))
-                    FilledTonalButton(onClick = { failed = false; retry++ }) { Text("Reintentar") }
-                }
-                list == null -> item {
+                list == null && !pages.failed -> item {
                     Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator()
                         Spacer(Modifier.width(16.dp))
                         Dim(if (from == null) "Buscando dónde estás…" else "Buscando el mejor bus…")
                     }
                 }
-                list.isEmpty() -> item { Dim("No hay ningún bus que te lleve ahora.", Modifier.padding(8.dp)) }
-                else -> itemsIndexed(list) { i, t -> TripCard(net, t, to, live, best = i == 0 && !extended, openLine) }
+                pages.confirmedEmpty -> item { Dim("No hay ningún bus que te lleve ahora.", Modifier.padding(8.dp)) }
+                list != null -> itemsIndexed(list) { i, t ->
+                    TripCard(net, t, to, live, best = i == 0 && pages.recommendFirst, showLive = !pages.failed, openLine)
+                }
             }
-            if (list != null && later != null) item {
-                TextButton(onClick = {
-                    val at = later
-                    scope.launch {
-                        if (from != null) live.plan(from.first, from.second, to, at).onSuccess { p ->
-                            extended = true
-                            trips = (trips.orEmpty() + p.trips).distinct()
-                            later = p.later.takeIf { it != at }
-                        }
+            if (pages.needsOrigin) return@LazyColumn
+            val cursor = pages.later
+            if (cursor != null) item {
+                val retryMore = pages.extended && pages.failed
+                if (retryMore) Dim("No se han podido consultar los siguientes buses.", Modifier.padding(8.dp))
+                TextButton(enabled = !pages.loadingMore, onClick = { pages = pages.requestMore(cursor) }) {
+                    val label = when {
+                        pages.loadingMore -> "Buscando más buses…"
+                        retryMore -> "Reintentar"
+                        else -> "Ver buses más tarde"
                     }
-                }) { Text("Ver buses más tarde") }
+                    Text(label)
+                }
+            }
+            if (pages.extended && !pages.loadingMore) item {
+                if (cursor == null && !list.isNullOrEmpty()) Dim("No hay más resultados para hoy.", Modifier.padding(8.dp))
+                TextButton(onClick = { pages = PlanPages() }) { Text("Volver a los buses de ahora") }
             }
         }
     }
@@ -181,17 +222,20 @@ fun PlanScreen(
 private fun PlacePicker(live: LiveStore, label: String, here: String?, pick: (Place?) -> Unit) {
     var q by remember(label) { mutableStateOf("") }
     var found by remember(label) { mutableStateOf(emptyList<Place>()) }
-    var none by remember(label) { mutableStateOf(false) }
-    LaunchedEffect(q) {
-        none = false
-        found = if (q.isBlank()) Known.all.map { it.place } else Known.first(q, emptyList())
+    var message by remember(label) { mutableStateOf<String?>(null) }
+    val query = q.trim()
+    LaunchedEffect(label, query) {
+        message = null
+        found = if (query.isEmpty()) Known.all.map { it.place } else Known.first(query, emptyList())
+        if (query.length < 3) return@LaunchedEffect
         delay(350)
-        if (q.trim().length < 3) {
-            return@LaunchedEffect
+        val r = live.places(query)
+        currentCoroutineContext().ensureActive()
+        if (q.trim() != query) return@LaunchedEffect
+        found = Known.first(query, r.getOrDefault(emptyList())).take(6)
+        if (found.isEmpty()) {
+            message = if (r.isFailure) "No se ha podido buscar el lugar." else "No encuentro \"$query\" en Santiago"
         }
-        val r = live.places(q.trim())
-        found = Known.first(q, r.getOrDefault(emptyList())).take(6)
-        none = found.isEmpty()
     }
     Column {
         OutlinedTextField(
@@ -199,7 +243,7 @@ private fun PlacePicker(live: LiveStore, label: String, here: String?, pick: (Pl
             placeholder = { Text("Calle, edificio, hospital…") }, singleLine = true,
         )
         if (here != null) TextButton(onClick = { pick(null) }) { Text(here) }
-        if (none) Dim("No encuentro \"${q.trim()}\" en Santiago", Modifier.padding(8.dp))
+        message?.let { Dim(it, Modifier.padding(8.dp)) }
         found.forEach { p -> PlaceRow(p) { pick(p) } }
     }
 }
@@ -229,7 +273,7 @@ fun NewRouteScreen(live: LiveStore, onBack: () -> Unit, save: (SavedRoute) -> Un
 }
 
 @Composable
-private fun TripCard(net: Network, t: Trip, to: Place, live: LiveStore, best: Boolean, openLine: (Int, Int?) -> Unit) {
+private fun TripCard(net: Network, t: Trip, to: Place, live: LiveStore, best: Boolean, showLive: Boolean, openLine: (Leg) -> Unit) {
     val bus = t.legs.firstOrNull { it.line != null }
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp)) {
@@ -244,14 +288,14 @@ private fun TripCard(net: Network, t: Trip, to: Place, live: LiveStore, best: Bo
                 Dim("${t.minutes} min")
             }
             Dim(if (bus == null) "Andando llegas antes que en bus" else "Sal a las ${t.leaves}")
-            t.legs.forEach { l -> LegRow(net, l, to, live, first = l === bus, openLine) }
+            t.legs.forEach { l -> LegRow(net, l, to, live, first = showLive && l === bus, openLine) }
         }
     }
 }
 
 @Composable
-private fun LegRow(net: Network, l: Leg, to: Place, live: LiveStore, first: Boolean, openLine: (Int, Int?) -> Unit) {
-    val click = if (l.line != null) Modifier.clickable { openLine(l.line, l.fromStop) } else Modifier
+private fun LegRow(net: Network, l: Leg, to: Place, live: LiveStore, first: Boolean, openLine: (Leg) -> Unit) {
+    val click = if (l.line != null) Modifier.clickable { openLine(l) } else Modifier
     Row(Modifier.fillMaxWidth().then(click).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.width(56.dp)) {
             if (l.line != null) LineBadge(net.line(l.line)) else Dim("a pie")
@@ -260,8 +304,10 @@ private fun LegRow(net: Network, l: Leg, to: Place, live: LiveStore, first: Bool
             if (l.line == null) {
                 Text("Anda ${l.minutes} min hasta ${l.toName.ifEmpty { to.name }}", style = MaterialTheme.typography.bodyLarge)
             } else {
-                Text("Coge el ${net.line(l.line)?.code} a las ${l.leaves}", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
-                val soon = if (first) liveMinutes(l, live) else null
+                val line = net.line(l.line)
+                Text("Coge el ${line?.code ?: l.line} a las ${l.leaves}", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                if (l.towards.isNotBlank()) Dim("Dirección: ${l.towards}")
+                val soon = if (first) line?.minutesForTrip(l, live) else null
                 if (soon != null) Text(
                     if (soon <= 0) "Está llegando a la parada" else "En vivo: llega en $soon min",
                     style = MaterialTheme.typography.bodyMedium,
@@ -274,10 +320,15 @@ private fun LegRow(net: Network, l: Leg, to: Place, live: LiveStore, first: Bool
     }
 }
 
+// A line-only prediction must match both the destination and the planned time.
+// Keep the same rules on saved routes, the trip card and the line detail.
+internal fun Line.minutesForTrip(leg: Leg, live: LiveStore, now: Long = System.currentTimeMillis()) =
+    if (allBranchesReach(leg)) liveMinutes(leg, live, now) else null
+
 /** Real minutes for the bus the plan means: only if the live one is close to its timetable time. */
-fun liveMinutes(l: Leg, live: LiveStore): Int? {
-    val m = l.fromStop?.let { live.stops[it] }?.data?.firstOrNull { it.line == l.line }?.minutes ?: return null
-    return m.takeIf { sameBus(LocalTime.now(Api.MADRID), it, l.leaves) }
+fun liveMinutes(l: Leg, live: LiveStore, now: Long = System.currentTimeMillis()): Int? {
+    val m = l.fromStop?.let { live.stops[it] }?.fresh(now)?.firstOrNull { it.line == l.line }?.minutes ?: return null
+    return m.takeIf { sameBus(serviceTime(now).toLocalTime(), it, l.leaves) }
 }
 
 fun sameBus(now: LocalTime, liveMinutes: Int, planned: String): Boolean {
