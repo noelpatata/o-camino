@@ -4,7 +4,6 @@ package com.noel.ocamino
 
 import android.Manifest
 import android.content.Context
-import android.location.Location
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -86,11 +85,9 @@ fun HomeScreen(
 ) {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("ocamino", Context.MODE_PRIVATE) }
-    var granted by remember { mutableStateOf(Locator.granted(ctx)) }
-    var fix by remember { mutableStateOf<Location?>(null) }
+    var granted by remember(resumed) { mutableStateOf(Locator.granted(ctx)) }
     val askLocation = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
         granted = res.values.any { it }
-        if (granted) Locator.locate(ctx) { fix = it }
     }
     val perms = arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
     // First launch: ask straight away, nearby stops are half the point of the home screen.
@@ -100,16 +97,18 @@ fun HomeScreen(
             askLocation.launch(perms)
         }
     }
-    LaunchedEffect(resumed, granted) {
-        if (resumed && granted) Locator.locate(ctx) { fix = it }
-    }
-
-    val near = fix?.let { net.nearest(it.latitude, it.longitude) }.orEmpty()
+    val fix = rememberFix(resumed && granted)
+    val near = remember(net, fix) { fix?.let { net.nearest(it.latitude, it.longitude) }.orEmpty() }
     val farAway = (near.firstOrNull()?.second ?: 0) > 3000
     // Without a position in Santiago the screen still shows live times: the busiest stops in the centre.
     val main = remember(net) { net.known() }
-    val noPlace = !granted || farAway
-    val nearShown: List<Pair<Stop, Int?>> = (if (noPlace) main.map { it to null } else near).filter { it.first.id !in favs.ids }
+    val noPlace = fix == null || farAway
+    val approximate = !noPlace && !Locator.precise(ctx)
+    val nearShown = when {
+        noPlace -> main.map { it to null }
+        approximate -> near.map { it.first to null }
+        else -> near
+    }.filter { it.first.id !in favs.ids }
     // His position in ~100 m steps, so GPS jitter doesn't ask for everything again.
     val lat = fix?.takeIf { !farAway }?.let { Math.round(it.latitude * 1000) / 1000.0 }
     val lon = fix?.takeIf { !farAway }?.let { Math.round(it.longitude * 1000) / 1000.0 }
@@ -227,7 +226,8 @@ fun HomeScreen(
                         FilledTonalButton(onClick = { askLocation.launch(perms) }) { Text("Activar ubicación") }
                     }
                 }
-            } else if (fix == null) item { Dim("Buscando dónde estás…", Modifier.padding(start = 4.dp)) }
+            } else if (fix == null) item { Dim("Sin ubicación. Puedes elegir una parada.", Modifier.padding(start = 4.dp)) }
+            else if (approximate) item { Dim("Ubicación aproximada. Comprueba la parada.", Modifier.padding(start = 4.dp)) }
             items(nearShown, key = { "n${it.first.id}" }) { (stop, d) -> StopCard(net, stop, live, d) { openStop(stop.id) } }
 
             if (favs.ids.isEmpty()) item {

@@ -3,6 +3,7 @@
 package com.noel.ocamino
 
 import android.location.Location
+import android.os.CancellationSignal
 import android.os.SystemClock
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -85,9 +86,6 @@ private class MyStop(val stop: Int, val meters: Int?)
 /** Further than this from every stop of the line, he is not "at" it. */
 private const val NEAR_M = 1500
 
-private fun recent(l: Location) =
-    SystemClock.elapsedRealtimeNanos() - l.elapsedRealtimeNanos < 15 * 60 * 1_000_000_000L
-
 /** The stop he opened the line from (a planned trip boards there), else the nearest one. */
 private fun myStopOn(net: Network, route: Route, fix: Location?, fromStop: Int?): MyStop? {
     fun at(s: Stop) = MyStop(s.id, fix?.let { distanceM(it.latitude, it.longitude, s.lat, s.lon) })
@@ -102,15 +100,30 @@ private fun myStopOn(net: Network, route: Route, fix: Location?, fromStop: Int?)
 fun rememberFix(resumed: Boolean): Location? {
     val ctx = LocalContext.current
     val granted = Locator.granted(ctx)
-    var fix by remember { mutableStateOf<Location?>(null) }
-    LaunchedEffect(resumed, granted) {
+    var fix by remember(ctx, resumed, granted) { mutableStateOf<Location?>(null) }
+    LaunchedEffect(ctx, resumed, granted) {
         if (!resumed || !granted) return@LaunchedEffect
-        while (true) {
-            Locator.locate(ctx) { if (recent(it)) fix = it }
-            delay(30_000)
+        while (Locator.granted(ctx)) {
+            val request = CancellationSignal()
+            try {
+                Locator.locate(ctx, request) {
+                    if (it.elapsedRealtimeNanos >= (fix?.elapsedRealtimeNanos ?: 0L)) fix = it
+                }
+                delay(30_000)
+            } finally {
+                request.cancel()
+            }
         }
+        fix = null
     }
-    return fix
+    // Expire the cached fix even if all providers stay silent and the screen is idle.
+    LaunchedEffect(fix) {
+        val stamp = fix?.elapsedRealtimeNanos ?: return@LaunchedEffect
+        val remaining = FIX_LIFETIME_NS - (SystemClock.elapsedRealtimeNanos() - stamp)
+        delay((remaining + 999_999L) / 1_000_000L)
+        if (fix?.elapsedRealtimeNanos == stamp) fix = null
+    }
+    return fix?.takeIf { recentFix(it.elapsedRealtimeNanos, SystemClock.elapsedRealtimeNanos()) }
 }
 
 @Composable
@@ -150,7 +163,8 @@ fun LineScreen(
 
     val fix = rememberFix(resumed)
     val granted = Locator.granted(LocalContext.current)
-    val mine = myStopOn(net, route, fix, fromStop)
+    val approximate = fix != null && !Locator.precise(LocalContext.current)
+    val mine = myStopOn(net, route, fix.takeUnless { approximate }, fromStop)
     val target = mine?.stop
     val reading = target?.let { live.stops[it] }
     val eta = reading?.data?.firstOrNull { it.line == lineId }?.let { left(it.minutes, reading.at, now) }
@@ -222,7 +236,8 @@ fun LineScreen(
             }
             when {
                 mine != null -> ComingToYou(net, mine, reading, eta, now)
-                granted && fix == null -> EtaNote("Buscando dónde estás…")
+                approximate -> EtaNote("Ubicación aproximada. Elige una parada.")
+                granted && fix == null -> EtaNote("Sin ubicación. Puedes elegir una parada.")
                 granted -> EtaNote("Ninguna parada de esta línea cerca de ti")
             }
             BusMap(
@@ -321,7 +336,7 @@ private fun ComingToYou(net: Network, mine: MyStop, reading: Live<List<Arrival>>
                     when {
                         !gps -> name
                         walk == 0 -> "Estás en $name"
-                        else -> "$name · a ${distText(mine.meters ?: 0)}, ~$walk min andando"
+                        else -> "$name · a ${distText(mine.meters)}, ~$walk min andando"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = dim,

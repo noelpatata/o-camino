@@ -66,13 +66,19 @@ fun PlanScreen(
     openLine: (Int, Int?) -> Unit,
 ) {
     val granted = Locator.granted(LocalContext.current)
-    val fix = rememberFix(resumed)
     var typed by remember { mutableStateOf(start) }
     var choosing by remember { mutableStateOf(false) }
+    val fix = rememberFix(resumed && (typed == null || choosing))
     val here = fix?.takeIf { distanceM(it.latitude, it.longitude, 42.8782, -8.5448) < 20_000 }
+    val approximate = here != null && !Locator.precise(LocalContext.current)
     // ~100 m steps, so GPS jitter doesn't ask again.
     val from = typed?.let { it.lat to it.lon } ?: here?.let { Math.round(it.latitude * 1000) / 1000.0 to Math.round(it.longitude * 1000) / 1000.0 }
-    val askOrigin = choosing || (typed == null && (!granted || (fix != null && here == null)))
+    // Keep the picker open if a fix arrives while the passenger is typing.
+    LaunchedEffect(resumed, from, granted, fix != null, choosing) {
+        if (!resumed || from != null || choosing) return@LaunchedEffect
+        if (granted && fix == null) delay(8_000)
+        choosing = true
+    }
 
     var trips by remember(from) { mutableStateOf<List<Trip>?>(null) }
     var later by remember(from) { mutableStateOf<String?>(null) }
@@ -80,8 +86,8 @@ fun PlanScreen(
     var failed by remember(from) { mutableStateOf(false) }
     var retry by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
-    LaunchedEffect(from, resumed, extended, retry) {
-        if (from == null || !resumed || extended) return@LaunchedEffect
+    LaunchedEffect(from, resumed, extended, retry, choosing) {
+        if (from == null || !resumed || extended || choosing) return@LaunchedEffect
         while (true) {
             live.plan(from.first, from.second, to, null)
                 .onSuccess { trips = it.trips; later = it.later; failed = false }
@@ -102,14 +108,14 @@ fun PlanScreen(
                         Text("A ${to.name}", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                "Desde " + (typed?.name ?: "donde estás"),
+                                "Desde " + (typed?.name ?: if (approximate) "tu ubicación aproximada" else "donde estás"),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            if (!askOrigin) Text(
+                            if (!choosing) Text(
                                 "Cambiar",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
@@ -138,9 +144,10 @@ fun PlanScreen(
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = pad.calculateTopPadding() + 4.dp, bottom = pad.calculateBottomPadding() + 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (askOrigin) {
+            if (choosing) {
                 item {
-                    PlacePicker(live, "¿Desde dónde sales?", "Desde donde estoy".takeIf { here != null }) { typed = it; choosing = false }
+                    val current = if (approximate) "Desde mi ubicación aproximada" else "Desde donde estoy"
+                    PlacePicker(live, "¿Desde dónde sales?", current.takeIf { here != null }) { typed = it; choosing = false }
                 }
                 return@LazyColumn
             }
