@@ -8,7 +8,11 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -21,6 +25,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -46,15 +52,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val first = Network.load(this)
         val favs = Favourites(this)
         val live = LiveStore()
         val routes = SavedRoutes(this)
         setContent {
             CaminoTheme {
-                var net by remember { mutableStateOf(first) }
+                var net by remember { mutableStateOf<Network?>(null) }
                 val ctx = LocalContext.current
                 LaunchedEffect(Unit) {
+                    // Cache and asset reads, decoding and validation must not block the first frame.
+                    net = withContext(Dispatchers.IO) { Network.load(ctx) }
                     delay(4000) // let the first live times go first
                     try {
                         withContext(Dispatchers.IO) { Network.refreshIfStale(ctx) }?.let { net = it }
@@ -64,7 +71,14 @@ class MainActivity : ComponentActivity() {
                         Log.w("OCamino", "network refresh: $e")
                     }
                 }
-                App(net, favs, routes, live, resumed.value)
+                val network = net
+                if (network != null) {
+                    App(network, favs, routes, live, resumed.value)
+                } else {
+                    Surface {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Cargando paradas…") }
+                    }
+                }
             }
         }
     }

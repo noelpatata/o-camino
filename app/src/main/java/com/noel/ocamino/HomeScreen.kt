@@ -126,27 +126,28 @@ fun HomeScreen(
     // Search and home are different lists: never carry one's scroll position into the other,
     // and every new query starts at the top (it used to open scrolled to the bottom).
     val searching = query.isNotBlank()
-    var places by remember { mutableStateOf(emptyList<Place>()) }
-    var searchingPlaces by remember { mutableStateOf(false) }
-    var placeSearchFailed by remember { mutableStateOf(false) }
-    LaunchedEffect(query) {
-        placeSearchFailed = false
-        val q = query.trim()
-        if (q.length < 3 || q.all(Char::isDigit)) {
-            places = emptyList()
-            searchingPlaces = false
-            return@LaunchedEffect
+    val q = query.trim()
+    val lookUpPlace = q.length >= 3 && !q.all(Char::isDigit)
+    var places by remember(q) { mutableStateOf(if (lookUpPlace) Known.first(q, emptyList()) else emptyList()) }
+    var searchingPlaces by remember(q) { mutableStateOf(lookUpPlace) }
+    var placeSearchFailed by remember(q) { mutableStateOf(false) }
+    // Typing 691 should not force two large layouts for 6 and 69 before the last keystroke.
+    var ready by remember(q) { mutableStateOf(q.length !in 1..2 || !q.all(Char::isDigit)) }
+    LaunchedEffect(q) {
+        if (!ready) {
+            delay(150)
+            ready = true
         }
-        places = Known.first(q, emptyList())
-        searchingPlaces = true
+        if (!lookUpPlace) return@LaunchedEffect
         delay(350) // until he stops typing
         val result = live.places(q)
         placeSearchFailed = result.isFailure
         places = Known.first(q, result.getOrDefault(emptyList())).take(5)
         searchingPlaces = false
     }
-    val listState = remember(searching) { LazyListState() }
-    LaunchedEffect(query) { if (searching) listState.scrollToItem(0) }
+    val lines = remember(net, q, ready) { if (ready && searching) net.searchLines(q) else emptyList() }
+    val stops = remember(net, q, ready) { if (ready && searching) net.searchStops(q) else emptyList() }
+    val listState = remember(q) { LazyListState() }
 
     Scaffold(
         topBar = { SearchBarRow(query, onQuery) },
@@ -163,9 +164,7 @@ fun HomeScreen(
             if (searching) {
                 if (places.isNotEmpty()) item { SectionTitle("Ir a") }
                 items(places) { p -> PlaceRow(p) { openPlan(null, p) } }
-                val lines = net.searchLines(query)
-                val stops = net.searchStops(query)
-                if (lines.isEmpty() && stops.isEmpty() && places.isEmpty()) item {
+                if (ready && lines.isEmpty() && stops.isEmpty() && places.isEmpty()) item {
                     val message = when {
                         searchingPlaces -> "Buscando…"
                         placeSearchFailed -> "No se ha podido buscar el lugar."
