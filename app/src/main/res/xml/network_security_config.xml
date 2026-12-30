@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Some Android 11–13 system stores lack the root used by STELA.
+         Source: https://cacerts.digicert.com/DigiCertTLSRSA4096RootG5.crt.pem -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">bus.stela.gal</domain>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="@raw/digicert_tls_rsa4096_root_g5" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>
